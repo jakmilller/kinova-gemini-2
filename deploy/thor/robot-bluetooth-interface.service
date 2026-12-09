@@ -1,0 +1,24 @@
+[Unit]
+Description=Robot kit Bluetooth link to the phone app (app_interface bluetooth_interface)
+# Start after Bluetooth and the pairing agent are up
+After=bluetooth.service robot-pairing-agent.service network-online.target
+Wants=bluetooth.service robot-pairing-agent.service network-online.target
+
+[Service]
+# install.sh replaces @USER@ with the account that owns the workspace (the node uses its
+# ~/.ros, venv and .env)
+User=@USER@
+EnvironmentFile=-/etc/default/robot-kit
+ExecStart=/usr/local/lib/robot-kit/run_bluetooth_interface.sh
+
+# Stop it like Ctrl-C: the node then stops the robot stack it launched
+# Only the node gets SIGINT
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=30
+
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

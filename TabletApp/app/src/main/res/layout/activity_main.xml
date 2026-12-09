@@ -156,7 +156,7 @@
         android:layout_marginTop="16dp"
         android:minHeight="48dp"
         android:textSize="20sp"
-        android:text="Hey Robot, I'm done"
+        android:text="Hey Robot, Shutdown"
         android:textColor="@color/white"
         android:backgroundTint="@color/stop_red"
         android:visibility="gone"/>

@@ -38,6 +38,7 @@ public final class KitMessages {
 
     private static final String CONFIG_PREFIX = "CONFIG ";
     private static final String STACK_PREFIX = "STACK ";
+    private static final String WIFI_PREFIX = "WIFI ";
     private static final String ROBOT_READY = "Robot ready.";
 
     private static final Handler main = new Handler(Looper.getMainLooper());
@@ -50,6 +51,8 @@ public final class KitMessages {
     @Nullable private static JSONObject presets;
     private static final List<Listener> listeners = new ArrayList<>();
     private static int nextRequestId = 0;
+    @Nullable private static String wifiSsid;
+    @NonNull private static String wifiPassword = "";
 
     private KitMessages() {}
 
@@ -93,6 +96,28 @@ public final class KitMessages {
         if (!isConnected()) return false;
         link.sendInstruction(STACK_PREFIX + "stop");
         return true;
+    }
+
+    // Set the WiFi network the kit should join on the next connection
+    public static void setWifi(@Nullable String ssid, @NonNull String password) {
+        wifiSsid = ssid == null || ssid.isEmpty() ? null : ssid;
+        wifiPassword = password;
+    }
+
+    // Set the kit's WiFi network and send it now if connected
+    public static void sendWifi(@Nullable String ssid, @NonNull String password) {
+        setWifi(ssid, password);
+        sendWifiIfSet();
+    }
+
+    private static void sendWifiIfSet() {
+        if (wifiSsid == null || !isConnected()) return;
+        try {
+            JSONObject wifi = new JSONObject().put("ssid", wifiSsid).put("password", wifiPassword);
+            link.sendInstruction(WIFI_PREFIX + wifi);
+        } catch (JSONException e) {
+            Log.w("KitMessages", "couldn't build the WiFi message", e);
+        }
     }
 
     // Send a config request
@@ -164,6 +189,7 @@ public final class KitMessages {
 
     private static void onConnectionChanged(boolean connected, @NonNull String detail) {
         if (connected) {
+            sendWifiIfSet();  // the kit joins the WiFi network chosen in Settings
             requestSync();   // holster + presets for the config editor
         } else {
             tools = null;    // re-sync on the next connection

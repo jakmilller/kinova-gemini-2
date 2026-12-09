@@ -5,8 +5,17 @@
     android:orientation="vertical"
     android:padding="16dp">
 
-    <!-- Which config.yaml block to edit. Options are set in RobotActivity.CONFIG_BLOCKS. -->
+    <TextView
+        android:id="@+id/screenTitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:text="Stations"
+        android:textAppearance="?android:attr/textAppearanceLarge"
+        android:textStyle="bold" />
+
     <com.google.android.material.textfield.TextInputLayout
+        android:id="@+id/dropdownLayout"
         style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

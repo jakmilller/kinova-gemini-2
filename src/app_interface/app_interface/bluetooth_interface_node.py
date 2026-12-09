@@ -9,6 +9,8 @@ import threading
 import json
 import time
 import collections
+import shutil
+import subprocess
 
 from .stack_launcher import StackLauncher, STACK_PREFIX
 
@@ -23,6 +25,10 @@ AF_BLUETOOTH = 31
 BTPROTO_RFCOMM = 3
 
 CONFIG_PREFIX = "CONFIG "
+# the app's Settings page sends the network the kit should join each time it connects. 
+# Joined with NetworkManager (nmcli)
+WIFI_PREFIX = "WIFI "
+NMCLI_TIMEOUT_S = 45
 
 _libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
@@ -103,6 +109,9 @@ class BluetoothInterfaceNode(Node):
         self._text_q = collections.deque(maxlen=200)
         self.sender_thread = threading.Thread(target=self.send_loop, daemon=True)
         self.sender_thread.start()
+
+        self._wifi_lock = threading.Lock()
+        self._wifi_pending = None
 
         self.get_logger().info(f'Bluetooth interface node listening on RFCOMM ch {RFCOMM_CHANNEL}')
 
@@ -212,6 +221,8 @@ class BluetoothInterfaceNode(Node):
             self.config_publisher.publish(String(data=payload))
         elif line.startswith(STACK_PREFIX):
             self.handle_stack_command(line[len(STACK_PREFIX):].strip())
+        elif line.startswith(WIFI_PREFIX):
+            self.handle_wifi(line[len(WIFI_PREFIX):].strip())
         else:
             self.launcher.submit_instruction(line, self.publish_instruction)
 
@@ -221,6 +232,96 @@ class BluetoothInterfaceNode(Node):
             self.launcher.stop()
         else:
             self.get_logger().warn(f'Unknown stack command from the app: {command!r}')
+
+
+    def handle_wifi(self, payload):
+        try:
+            data = json.loads(payload)
+            ssid = str(data['ssid'])
+            password = str(data.get('password', ''))
+        except (ValueError, KeyError, TypeError):
+            self.get_logger().warn('Malformed WIFI message from the app')
+            return
+        if not ssid:
+            return
+        with self._wifi_lock:
+            busy = self._wifi_pending is not None
+            self._wifi_pending = (ssid, password)
+        if not busy:
+            # nmcli can take tens of seconds, keep the Bluetooth read loop free
+            threading.Thread(target=self._wifi_worker, daemon=True, name='kit-wifi').start()
+
+    def _wifi_worker(self):
+        while True:
+            with self._wifi_lock:
+                request = self._wifi_pending
+            ssid, password = request
+            try:
+                self.join_wifi(ssid, password)
+            except Exception as e:   
+                self.get_logger().error(f'WiFi join for {ssid!r} failed: {e}')
+            with self._wifi_lock:
+                if self._wifi_pending == request:
+                    self._wifi_pending = None
+                    return
+
+    def join_wifi(self, ssid, password):
+        if shutil.which('nmcli') is None:
+            self.get_logger().error('nmcli not found; cannot join WiFi')
+            self.send_status_line("Kit WiFi: can't change networks on this kit.")
+            return
+        if self.current_wifi_ssid() == ssid:
+            self.get_logger().info(f'Already on WiFi {ssid!r}')
+            return
+
+        self.get_logger().info(f'Joining WiFi {ssid!r}')
+        self.send_status_line(f'Kit WiFi: connecting to {ssid}.')
+        cmd = ['nmcli', '--wait', str(NMCLI_TIMEOUT_S - 5), 'device', 'wifi', 'connect', ssid]
+        if password:
+            cmd += ['password', password]
+        try:
+            subprocess.run(['nmcli', 'device', 'wifi', 'rescan'], capture_output=True, timeout=15)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=NMCLI_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            self.get_logger().warn(f'Joining WiFi {ssid!r} timed out')
+            self.send_status_line(f"Kit WiFi: couldn't connect to {ssid} (timed out).")
+            return
+
+        if result.returncode == 0:
+            self.get_logger().info(f'Joined WiFi {ssid!r}')
+            self.send_status_line(f'Kit WiFi: connected to {ssid}.')
+        else:
+            reason = (result.stderr or result.stdout).strip()
+            if password:
+                reason = reason.replace(password, '***')
+            self.get_logger().warn(f'Joining WiFi {ssid!r} failed: {reason}')
+            self.send_status_line(f"Kit WiFi: couldn't connect to {ssid}. {self.wifi_failure_hint(reason)}")
+
+    @staticmethod
+    def wifi_failure_hint(reason):
+        r = reason.lower()
+        if 'not authorized' in r or 'insufficient privileges' in r:
+            return 'The kit is not allowed to change WiFi; rerun its install script.'
+        if 'secrets were required' in r or 'password' in r:
+            return 'Check the password.'
+        if 'no network with ssid' in r:
+            return 'The kit cannot see that network.'
+        return 'Check the network and password.'
+
+    @staticmethod
+    def current_wifi_ssid():
+        """SSID of the WiFi network the kit is on now, or None."""
+        try:
+            out = subprocess.run(['nmcli', '-t', '-f', 'ACTIVE,SSID', 'device', 'wifi', 'list',
+                                  '--rescan', 'no'],
+                                 capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        for row in out.splitlines():
+            if row.startswith('yes:'):
+                # nmcli -t escapes ':' in values as '\:'
+                return row[len('yes:'):].replace('\\:', ':')
+        return None
 
     def publish_instruction(self, instruction):
         msg = String()
