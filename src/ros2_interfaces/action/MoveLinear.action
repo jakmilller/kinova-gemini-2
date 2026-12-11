@@ -1,0 +1,10 @@
+# Goal - straight-line Cartesian move of the end effector by an offset in the base frame,
+# keeping the current orientation
+float32 dx    # meters, base frame
+float32 dy
+float32 dz
+---
+# Result
+bool success
+string message
+---

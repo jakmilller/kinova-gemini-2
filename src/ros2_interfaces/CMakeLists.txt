@@ -18,13 +18,13 @@ set(msg_files
 )
 
 set(srv_files
-  "srv/ComputeIK.srv"
   "srv/SetToolLength.srv"
 )
 
 set(action_files
   "action/CommandGripper.action"
   "action/MoveStraight.action"
+  "action/MoveLinear.action"
   "action/MoveToJoints.action"
   "action/MoveToPose.action"
   "action/ServoToTarget.action"

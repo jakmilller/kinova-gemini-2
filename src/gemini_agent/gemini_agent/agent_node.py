@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import threading
 import time
 
@@ -10,12 +11,13 @@ import rclpy
 from google import genai
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import Empty, String
 
 from gemini_agent import skills as skill_registry
 from gemini_agent.camera import Camera
-from gemini_agent.config import load_config
+from gemini_agent.config import REPO_ROOT, load_config
 from gemini_agent.robot import Robot
 from gemini_agent.session import Session
 from gemini_agent.skills import SkillContext
@@ -27,11 +29,22 @@ class AgentNode(Node):
         ros = cfg['ros']
         self.events_pub = self.create_publisher(String, ros['events_topic'], 10)
         self.image_pub = self.create_publisher(CompressedImage, ros['image_topic'], 10)
+        # latched, so a recorder started after the agent still gets the current config
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.session_config_pub = self.create_publisher(
+            String, ros.get('session_config_topic', '/agent/session_config'), latched)
+        self.code_version = _code_version()
 
     def emit(self, event_type: str, data: dict):
         event = {'t': time.time(), 'type': event_type, 'data': data}
         self.events_pub.publish(String(data=json.dumps(event, default=str)))
         self.get_logger().info(f'{event_type}: {json.dumps(data, default=str)[:300]}')
+
+    def publish_session_config(self, info: dict):
+        """What the model was set up with on this connection, plus the code version that ran."""
+        info = {'t': time.time(), **info, 'code': self.code_version}
+        self.session_config_pub.publish(String(data=json.dumps(info, default=str)))
+        self.emit('session_config', info)
 
     def publish_image(self, jpeg_bytes: bytes, image_id: str, reason: str):
         msg = CompressedImage()
@@ -41,6 +54,23 @@ class AgentNode(Node):
         msg.data = jpeg_bytes
         self.image_pub.publish(msg)
         self.emit('image', {'id': image_id, 'reason': reason})
+
+
+def _git(*args) -> str:
+    try:
+        return subprocess.run(['git', '-C', str(REPO_ROOT), *args], capture_output=True,
+                              text=True, timeout=5).stdout.strip()
+    except Exception as e:
+        return f'unavailable: {e}'
+
+
+def _code_version() -> dict:
+    """Commit plus any uncommitted changes, so a session can be tied to the exact code."""
+    return {
+        'commit': _git('rev-parse', 'HEAD'),
+        'dirty_files': _git('status', '--porcelain').splitlines(),
+        'diff': _git('diff', 'HEAD'),
+    }
 
 
 def main():
@@ -74,7 +104,8 @@ def main():
         robot=robot, camera=camera, cfg=cfg,
         emit=node.emit, publish_image=node.publish_image,
         genai_client=genai.Client(api_key=os.environ['GEMINI_API_KEY']))
-    session = Session(cfg, skill_registry.load(cfg['skills'], cfg), ctx)
+    session = Session(cfg, skill_registry.load(cfg['skills'], cfg), ctx,
+                      publish_session_config=node.publish_session_config)
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)

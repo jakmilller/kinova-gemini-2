@@ -21,6 +21,7 @@ class Snapshot:
     stamp: float             # seconds
     T_base_proj: np.ndarray  # 4x4, base_frame <- projection_frame
     image_id: str            # "img-0042"
+    tf_offset_s: float = 0.0  # stamp of the TF used - image stamp; 0 when TF had the image's stamp
 
 
 def _quat_to_matrix(x, y, z, w, t):
@@ -107,13 +108,15 @@ class Camera:
             depth_m = depth.astype(np.float32)
 
         self._counter += 1
+        T_base_proj, tf_offset_s = self._lookup_transform(stamp)
         return Snapshot(
             rgb=rgb,
             depth_m=depth_m,
             K=self._K,
             stamp=stamp,
-            T_base_proj=self._lookup_transform(stamp),
+            T_base_proj=T_base_proj,
             image_id=f'img-{self._counter:04d}',
+            tf_offset_s=tf_offset_s,
         )
 
     async def _await_transform(self, timeout: float = 5.0):
@@ -126,18 +129,24 @@ class Camera:
                 raise RuntimeError(f'no transform {base} <- {proj} after {timeout}s')
             await asyncio.sleep(0.05)
 
-    def _lookup_transform(self, stamp: float) -> np.ndarray:
-        """base_frame <- projection_frame at `stamp`, falling back to the latest transform."""
+    def _lookup_transform(self, stamp: float):
+        """-> (base_frame <- projection_frame at `stamp`, offset_s). Falls back to the latest
+        transform when TF can't give `stamp`; offset_s is then that transform's stamp minus
+        `stamp` (on a wrist camera, arm speed x offset is roughly the position error)."""
         base = self.cfg['base_frame']
         proj = self.cfg['projection_frame']
+        offset_s = 0.0
         try:
             tf = self.tf_buffer.lookup_transform(base, proj, Time(nanoseconds=int(stamp * 1e9)))
         except Exception:
             tf = self.tf_buffer.lookup_transform(base, proj, Time())
+            tf_stamp = tf.header.stamp.sec + tf.header.stamp.nanosec * 1e-9
+            # stamp 0 = all-static chain (camera not moving with the arm): no timing error
+            offset_s = (tf_stamp - stamp) if tf_stamp > 0.0 else 0.0
 
         t = tf.transform.translation
         r = tf.transform.rotation
-        return _quat_to_matrix(r.x, r.y, r.z, r.w, (t.x, t.y, t.z))
+        return _quat_to_matrix(r.x, r.y, r.z, r.w, (t.x, t.y, t.z)), offset_s
 
     # --- encoding ---
 

@@ -9,7 +9,8 @@ from geometry_msgs.msg import Vector3Stamped
 from rclpy.action import ActionClient
 from std_msgs.msg import Bool, Empty
 
-from ros2_interfaces.action import CommandGripper, MoveStraight, MoveToJoints, MoveToPose, ServoToTarget
+from ros2_interfaces.action import (CommandGripper, MoveLinear, MoveStraight, MoveToJoints,
+                                    MoveToPose, ServoToTarget)
 from ros2_interfaces.msg import RobotState
 from ros2_interfaces.srv import SetToolLength
 
@@ -39,6 +40,7 @@ class Robot:
         self._clients = {
             'command_gripper': ActionClient(node, CommandGripper, 'command_gripper'),
             'move_straight': ActionClient(node, MoveStraight, 'move_straight'),
+            'move_linear': ActionClient(node, MoveLinear, 'move_linear'),
             'move_to_joints': ActionClient(node, MoveToJoints, 'move_to_joints'),
             'move_to_pose': ActionClient(node, MoveToPose, 'move_to_pose'),
             'servo_to_target': ActionClient(node, ServoToTarget, 'servo_to_target'),
@@ -90,6 +92,13 @@ class Robot:
         goal = MoveStraight.Goal()
         goal.distance = float(distance)
         return await self._send_goal('move_straight', goal)
+
+    async def move_linear(self, dx: float, dy: float, dz: float) -> ActionResult:
+        """Straight-line Cartesian move by (dx, dy, dz) meters in the base frame, keeping the
+        current orientation (Kortex plans the line; no IK)."""
+        goal = MoveLinear.Goal()
+        goal.dx, goal.dy, goal.dz = float(dx), float(dy), float(dz)
+        return await self._send_goal('move_linear', goal)
 
     async def move_to_joints(self, angles) -> ActionResult:
         goal = MoveToJoints.Goal()

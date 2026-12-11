@@ -27,16 +27,6 @@ def chunk_status(text: str, chunk_bytes: int = DEFAULT_CHUNK_BYTES):
     total = len(pieces)
     return [f"{n}/{total}:".encode("ascii") + p for n, p in enumerate(pieces, 1)]
 
-def reassemble(frames):
-    payloads = []
-    for f in frames:
-        header, _, payload = f.partition(b":")
-        seq, _, total = header.partition(b"/")
-        payloads.append((int(seq), payload))
-
-    payloads.sort(key = lambda t: t[0])
-    return b"".join(p for _, p in payloads).decode("utf-8")
-
 def split_instructions(buf: bytearray):
     out = []
     while b"\n" in buf:

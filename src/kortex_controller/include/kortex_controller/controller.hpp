@@ -4,13 +4,11 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/empty.hpp>
-#include <std_msgs/msg/float64_multi_array.hpp>
 #include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 
 // Kortex API
 #include <BaseClientRpc.h>
-#include <BaseCyclicClientRpc.h>
 #include <ControlConfigClientRpc.h>
 #include <SessionManager.h>
 #include <RouterClient.h>
@@ -20,7 +18,6 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <chrono>
 #include <thread>
 #include <cmath>
@@ -31,14 +28,12 @@
 // Custom Interfaces
 #include "ros2_interfaces/action/command_gripper.hpp"
 #include "ros2_interfaces/action/move_straight.hpp"
+#include "ros2_interfaces/action/move_linear.hpp"
 #include "ros2_interfaces/action/move_to_joints.hpp"
 #include "ros2_interfaces/action/move_to_pose.hpp"
 #include "ros2_interfaces/action/servo_to_target.hpp"
 #include "ros2_interfaces/msg/robot_state.hpp"
-#include "ros2_interfaces/srv/compute_ik.hpp"
 #include "ros2_interfaces/srv/set_tool_length.hpp"
-
-
 
 namespace k_api = Kinova::Api;
 
@@ -51,6 +46,9 @@ public:
 
     using MoveStraight = ros2_interfaces::action::MoveStraight;
     using GoalHandleMoveStraight = rclcpp_action::ServerGoalHandle<MoveStraight>;
+
+    using MoveLinear = ros2_interfaces::action::MoveLinear;
+    using GoalHandleMoveLinear = rclcpp_action::ServerGoalHandle<MoveLinear>;
 
     using MoveToJoints = ros2_interfaces::action::MoveToJoints;
     using GoalHandleMoveToJoints = rclcpp_action::ServerGoalHandle<MoveToJoints>;
@@ -68,7 +66,6 @@ private:
     k_api::TransportClientTcp* mTransport;
     k_api::RouterClient* mRouter;
     k_api::Base::BaseClient* mBase;
-    k_api::BaseCyclic::BaseCyclicClient* mBaseCyclic;
     k_api::ControlConfig::ControlConfigClient* mControlConfig;
 
     // Mutex for thread-safe API access
@@ -84,26 +81,24 @@ private:
 
     // Kortex action notifications (start/end/abort + abort reason), counted so a polling loop
     // can tell whether an abort arrived after it sent its action
-    k_api::Common::NotificationHandle mActionNotifHandle;
     std::mutex mActionEventMutex;
     uint64_t mActionEventSeq{0};
     uint64_t mLastAbortSeq{0};          // seq of the most recent ACTION_ABORT (0 = none yet)
-    std::string mLastActionEvent;       // human-readable description of the most recent event
+    uint64_t mLastEndSeq{0};            // seq of the most recent ACTION_END (0 = none yet)
     std::string mLastAbortDetail;       // description of the most recent ACTION_ABORT
     uint64_t actionEventSeq();
     void onActionNotification(const k_api::Base::ActionNotification& n);
-    std::string describeArmState();
     std::atomic<bool> mFreeMove{false};
 
     // Action Servers
     rclcpp_action::Server<CommandGripper>::SharedPtr CommandGripperServer;
     rclcpp_action::Server<MoveStraight>::SharedPtr MoveStraightServer;
+    rclcpp_action::Server<MoveLinear>::SharedPtr MoveLinearServer;
     rclcpp_action::Server<MoveToJoints>::SharedPtr MoveToJointsServer;
     rclcpp_action::Server<MoveToPose>::SharedPtr MoveToPoseServer;
     rclcpp_action::Server<ServoToTarget>::SharedPtr ServoToTargetServer;
 
     // Services
-    rclcpp::Service<ros2_interfaces::srv::ComputeIK>::SharedPtr ComputeIKService;
     rclcpp::Service<ros2_interfaces::srv::SetToolLength>::SharedPtr SetToolLengthService;
 
     // Publishers and Timers
@@ -113,7 +108,6 @@ private:
 
     // Subscribers
     rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr SubStop;
-    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr SubJointVelocity;
     rclcpp::Subscription<geometry_msgs::msg::Vector3Stamped>::SharedPtr SubServoVector;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr SubFreeMove;
 
@@ -126,7 +120,7 @@ private:
     // ServoToTarget PD gains and limits
     double mServoKp{1.0};               // 1/s
     double mServoKd{0.0};               // s
-    double mServoMaxSpeed{0.10};        // m/s
+    double mServoMaxSpeed{0.04};        // m/s
     double mServoVectorTimeout{0.5};    // s without a new vector before the arm is stopped
     double mServoTimeout{60.0};         // s for the whole goal
 
@@ -137,14 +131,17 @@ private:
     int mIKAttempts{50};
     double mIKPositionTol{0.005};      // metres
     double mIKOrientationTol{2.0};     // degrees
+    // per-joint weight on |delta angle| when ranking IK solutions (joint 1 first); joints past
+    // the end of the list weigh 1
+    std::vector<double> mIKJointWeights{4.0, 3.0, 3.0, 3.0, 1.0, 1.0, 1.0};
+    double mIKSeedSpreadDeg{20.0};     // restart seeds = measured +/- this, per joint
     std::mt19937 mRng{std::random_device{}()};
 
     // Publishers/Helpers
     void publishState();
     void publishJointStates(const k_api::Base::JointAngles& joints, float gripper_pos);
     void handleStop(const std_msgs::msg::Empty::SharedPtr);
-    void stopArm();   
-    void handleJointVelocity(const std_msgs::msg::Float64MultiArray::SharedPtr);
+    void stopArm();
     void handleServoVector(const geometry_msgs::msg::Vector3Stamped::SharedPtr);
     float get_gripper_position();
     void handleFreeMove(const std_msgs::msg::Bool::SharedPtr);
@@ -152,6 +149,7 @@ private:
     // Action Execution Functions
     void execute_gripper(const std::shared_ptr<GoalHandleCommandGripper>);
     void execute_straight(const std::shared_ptr<GoalHandleMoveStraight>);
+    void execute_linear(const std::shared_ptr<GoalHandleMoveLinear>);
     void execute_joints(const std::shared_ptr<GoalHandleMoveToJoints>);
     void execute_pose(const std::shared_ptr<GoalHandleMoveToPose>);
     void execute_servo(const std::shared_ptr<GoalHandleServoToTarget>);
@@ -165,6 +163,10 @@ private:
     rclcpp_action::CancelResponse handle_straight_cancel(const std::shared_ptr<GoalHandleMoveStraight>);
     void handle_straight_accepted(const std::shared_ptr<GoalHandleMoveStraight>);
 
+    rclcpp_action::GoalResponse handle_linear_goal(const rclcpp_action::GoalUUID &, std::shared_ptr<const MoveLinear::Goal>);
+    rclcpp_action::CancelResponse handle_linear_cancel(const std::shared_ptr<GoalHandleMoveLinear>);
+    void handle_linear_accepted(const std::shared_ptr<GoalHandleMoveLinear>);
+
     rclcpp_action::GoalResponse handle_joints_goal(const rclcpp_action::GoalUUID &, std::shared_ptr<const MoveToJoints::Goal>);
     rclcpp_action::CancelResponse handle_joints_cancel(const std::shared_ptr<GoalHandleMoveToJoints>);
     void handle_joints_accepted(const std::shared_ptr<GoalHandleMoveToJoints>);
@@ -177,10 +179,7 @@ private:
     rclcpp_action::CancelResponse handle_servo_cancel(const std::shared_ptr<GoalHandleServoToTarget>);
     void handle_servo_accepted(const std::shared_ptr<GoalHandleServoToTarget>);
 
-    // Service Callback
-    void handleComputeIK(
-        const std::shared_ptr<ros2_interfaces::srv::ComputeIK::Request> request,
-        std::shared_ptr<ros2_interfaces::srv::ComputeIK::Response> response);
+    // Service Callbacks
     void handleSetToolLength(
         const std::shared_ptr<ros2_interfaces::srv::SetToolLength::Request> request,
         std::shared_ptr<ros2_interfaces::srv::SetToolLength::Response> response);
@@ -193,7 +192,8 @@ private:
     // Motion Helpers
     bool solveIK(const k_api::Base::Pose& target, k_api::Base::JointAngles& ik_solution_out, std::string& error_out);
     static double angularDelta(double from_deg, double to_deg);
-    static double jointMotionCost(const k_api::Base::JointAngles& from, const k_api::Base::JointAngles& to);
+    static double jointMotionCost(const k_api::Base::JointAngles& from, const k_api::Base::JointAngles& to,
+                                  const std::vector<double>* weights = nullptr);
     bool poseMatches(const k_api::Base::Pose& a, const k_api::Base::Pose& b) const;
     static double orientationErrorDeg(const k_api::Base::Pose& a, const k_api::Base::Pose& b);
     void toolZAxis(float theta_x, float theta_y, float theta_z, double out[3]) const;

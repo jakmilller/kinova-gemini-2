@@ -92,42 +92,13 @@ def generate_launch_description():
         parameters=[robot_description],
     )
 
-# camera transform, according to OnShape assembly (end effector origin to left depth camera origin)
-    # realsense_transform = Node(
-    #     package='tf2_ros',
-    #     executable='static_transform_publisher',
-    #     arguments=[
-    #         '0.0175',  # x offset (offsets calculated from OnShape assembly)
-    #         '0.0635',    # y offset
-    #         '-0.004234',   # z offset
-    #         '-1.5708',    # roll
-    #         '-1.5708',    # pitch
-    #         '0.0',    # yaw
-    #         'end_effector_link',  # kinova camera frame
-    #         'realsense_link'  # external RealSense frame
-    #     ],
-    #     name='realsense_transform'
-    # )
-
-# from easy_handeye2 calibration
-
-# transform:
-#   translation:
-#     x: 0.02007401496991271
-#     y: 0.06197335285291799
-#     z: -0.030076264611610615
-#   rotation:
-#     x: -0.48994649383326205
-#     y: -0.5168790844934305
-#     z: -0.4667655095515981
-#     w: 0.5243266198532772
-
-# both OnShape and easy_handeye2 calibration was slightly off. Manually calibrated using scratch/aruco_camera_calibration.py
+    # camera transform, hand-calibrated with scratch/aruco_camera_calibration.py (the OnShape
+    # and easy_handeye2 values were both slightly off)
     realsense_transform = Node(
         package='tf2_ros',
         executable='static_transform_publisher',
         arguments=[
-            '0.010074',  # x offset 
+            '0.010074',  # x offset
             '0.075',    # y offset
             '-0.004234',   # z offset
             '-1.5708',    # roll

@@ -1,6 +1,6 @@
 """ArUco detection: a marker id and a snapshot in, a base-frame point out.
 
-Used by the holster skills to find the tool holder. Points are deprojected and
+Used by the holster and drink skills. Points are deprojected and
 transformed exactly the way `localize.measure` does, so they are directly
 comparable with `look` results.
 """
@@ -55,13 +55,10 @@ def to_base(point_cam, snapshot):
     return (snapshot.T_base_proj @ np.append(point_cam, 1.0))[:3]
 
 
-def locate(snapshot, marker_id: int, offset_cam=(0.0, 0.0, 0.0)) -> dict:
-    """Find `marker_id` and return `marker_center + offset_cam` in the base frame.
+def locate(snapshot, marker_id: int) -> dict:
+    """Find `marker_id` and return its center in the base frame.
 
-    `offset_cam` is in meters in the projection frame (optical convention:
-    +x image right, +y image down, +z away from the camera).
-
-    -> {'found': True, 'point_base': (3,), 'marker_base': (3,)} or
+    -> {'found': True, 'point_base': (3,), 'seen': [ids]} or
        {'found': False, 'reason': str, 'seen': [ids]}
     """
     corners, seen = detect(snapshot.rgb, marker_id)
@@ -73,9 +70,4 @@ def locate(snapshot, marker_id: int, offset_cam=(0.0, 0.0, 0.0)) -> dict:
         return {'found': False, 'reason': f'marker {marker_id} found but no valid depth on it',
                 'seen': seen}
 
-    return {
-        'found': True,
-        'point_base': to_base(marker_cam + np.array(offset_cam, dtype=float), snapshot),
-        'marker_base': to_base(marker_cam, snapshot),
-        'seen': seen,
-    }
+    return {'found': True, 'point_base': to_base(marker_cam, snapshot), 'seen': seen}

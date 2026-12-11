@@ -17,25 +17,22 @@ skills:                          # enabled skills; comment a line out to remove 
   - attach
   - detach
   - itch                       # needs the `itcher` entry in tools:
+  - attach_drink               # needs the `drink` preset
+  - detach_drink
   # - move_to_pose               # raw 6-DoF Euler pose; off by default
 
 tools:   # holster tools - maintain to match the physical holster.
                                  #   marker: ArUco id on the tool's holster slot
                                  #   length (meters): how far the tool extends the TCP along tool +Z, meters (measured by hand; default 0)
-  nothing: {marker: 1}
-  fork: {marker: 1, length: 0.072}
-  itcher: {marker: 2, length: 0.0}   # itch skill's tool: set its marker id and measured length, then uncomment
+  itcher: {marker: 1, length: 0.07}
 
 presets:                         # joint angles, degrees (7 values). Keys become the go_to_preset enum.
-  home: [0.0, 340.2, 179.3, 226.1, 358.5, 329.6, 92.1]                    # default position
+  home: [6.8, 348.2, 172.0, 219.1, 1.57, 9.77, 86.8]                  # default position
   #user: [358.8, 32.4, 181.3, 277.9, 359.1, 24.5, 90.0]                    # facing the user
-  user: [120, 15, 180, 229, 359, 54, 90]
-  #holster: [0.0, 351, 179.3, 242.7, 359.9, 293.8, 90.0] # test
-  holster: [326.4, 6.87, 149.0, 257.3, 8.86, 291.2, 29.7] # sprint review
-  cup: [18.2, 44.9, 180.0, 294.1, 120.1, 96.6, 27.6] # measured by hand
-
-
-
+  user: [358.1, 345.6, 147.4, 230.8, 1.6, 13.2, 86.8]                    # facing the user
+  #holster: [271.62, 347.0, 187.25, 220.21, 355.65, 322.06, 103.5] # sprint review
+  holster: [267.6, 337.0, 187.2, 240.2, 356.4, 292.0, 99.2]
+  drink: [63.7, 41.9, 171.5, 258.3, 0.58, 53.2, 95.2] # facing the user, ready to drink
 
 
 perception:
@@ -67,3 +64,4 @@ ros:
   state_topic: /robot_state
   events_topic: /agent/events
   image_topic: /agent/model_image
+  session_config_topic: /agent/session_config   # latched: prompt, tools, cfg, git version per connection

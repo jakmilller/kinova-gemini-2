@@ -82,8 +82,14 @@
       <span class="flex h-2 w-2 rounded-full bg-purple-400 animate-pulse"></span>
     </div>
 
-    <div id="timeline" class="flex-grow bg-gray-50 p-4 overflow-y-auto flex flex-col gap-2 leading-relaxed">
-      <div class="text-gray-400 italic text-[10px] text-center uppercase tracking-widest py-2 border-b border-gray-100 mb-2 shrink-0">Neural bridge active</div>
+    <div class="relative flex-grow min-h-0 flex flex-col">
+      <div id="timeline" class="flex-grow bg-gray-50 p-4 overflow-y-auto flex flex-col gap-2 leading-relaxed">
+        <div class="text-gray-400 italic text-[10px] text-center uppercase tracking-widest py-2 border-b border-gray-100 mb-2 shrink-0">Neural bridge active</div>
+      </div>
+      <button id="jump-latest" type="button"
+              class="hidden absolute bottom-3 left-1/2 -translate-x-1/2 bg-gray-900/80 hover:bg-gray-900 text-white text-[10px] font-bold uppercase tracking-widest px-3 py-1.5 rounded-full shadow-lg">
+        <i class="fas fa-arrow-down mr-1"></i>Latest
+      </button>
     </div>
 
     <div class="p-3 border-t border-gray-100 bg-white shrink-0">
@@ -107,9 +113,10 @@
       </div>
     </div>
     <!-- No width= on the stream URL: web_video_server serves the camera's native
-         resolution, and the image is only ever letterboxed, never scaled per-axis. -->
+         resolution. w-full h-full + object-contain scales it up to fill the box while
+         keeping its aspect ratio (bars only on the axis where the shapes differ). -->
     <div class="flex-grow min-h-0 bg-black rounded-md overflow-hidden flex items-center justify-center border border-gray-200">
-      <img id="video-stream" alt="camera stream" class="max-w-full max-h-full w-auto h-auto object-contain"
+      <img id="video-stream" alt="camera stream" class="w-full h-full object-contain"
            src="http://localhost:8080/stream?topic=/camera/realsense/color/image_raw&type=mjpeg">
     </div>
   </div>
@@ -155,12 +162,28 @@ const orphanImages = {};    // image_id -> data URI that arrived before its even
 let modelBubble = null;     // consecutive model_text chunks append here
 let thoughtBox = null;
 
-function atBottom() { return TL.scrollHeight - TL.scrollTop - TL.clientHeight < 80; }
+// Autoscroll: follow the newest entry unless the user has scrolled up to read.
+// Content keeps growing after it is appended (streamed text, images decoding), so
+// follow is a sticky flag changed only by scrolling, not re-measured on each add.
+const jumpBtn = document.getElementById('jump-latest');
+let follow = true;
+function atBottom() { return TL.scrollHeight - TL.scrollTop - TL.clientHeight < 40; }
+function scrollToLatest() { TL.scrollTop = TL.scrollHeight; }
+function setFollow(on) {
+  follow = on;
+  jumpBtn.classList.toggle('hidden', on);
+}
+TL.addEventListener('scroll', () => setFollow(atBottom()));
+jumpBtn.onclick = () => { setFollow(true); scrollToLatest(); };
+// new entries, streamed text, opened <details>: keep the bottom in view
+new MutationObserver(() => { if (follow) scrollToLatest(); })
+  .observe(TL, { childList: true, subtree: true, characterData: true, attributes: true });
+// images grow the timeline when they finish decoding (load does not bubble: capture)
+TL.addEventListener('load', () => { if (follow) scrollToLatest(); }, true);
+
 function add(el) {
-  const stick = atBottom();
   el.classList.add('entry');
   TL.appendChild(el);
-  if (stick) TL.scrollTop = TL.scrollHeight;
   return el;
 }
 function make(tag, cls, text) {
@@ -258,7 +281,6 @@ new ROSLIB.Topic({
     img.src = uri;
     card.appendChild(img);
     delete pendingImages[id];
-    if (atBottom()) TL.scrollTop = TL.scrollHeight;
   } else {
     orphanImages[id] = uri;   // event has not arrived yet
   }
@@ -274,6 +296,7 @@ new ROSLIB.Topic({
 });
 
 function render(type, d) {
+  if (type === 'usage' || type === 'session_config') return;   // logged for the bag, not shown
   if (type !== 'model_text') modelBubble = null;
   if (type !== 'model_thought') thoughtBox = null;
 
@@ -296,7 +319,6 @@ function render(type, d) {
     case 'model_text':
       if (!modelBubble) modelBubble = add(make('div', 'bubble bubble-model', ''));
       modelBubble.textContent += (d.text || '');
-      if (atBottom()) TL.scrollTop = TL.scrollHeight;
       break;
 
     case 'model_thought':
@@ -347,7 +369,6 @@ function render(type, d) {
       const details = card.appendChild(make('details', 'mt-1'));
       details.appendChild(make('summary', 'cursor-pointer text-gray-400 font-bold uppercase tracking-widest text-[10px]', 'result'));
       details.appendChild(make('pre', 'mt-1 text-gray-700', JSON.stringify(r, null, 2)));
-      if (atBottom()) TL.scrollTop = TL.scrollHeight;
       break;
     }
 
