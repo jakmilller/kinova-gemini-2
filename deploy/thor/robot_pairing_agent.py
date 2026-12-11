@@ -85,7 +85,7 @@ class PairingWindow:
     def open(self):
         """Open (or reopen) the window for window_s seconds."""
         self.closes_at = time.monotonic() + self.window_s
-        set_adapter(self.bus, 'Pairabl # GLib timer that will close ite', dbus.Boolean(True))
+        set_adapter(self.bus, 'Pairable', dbus.Boolean(True))
         set_adapter(self.bus, 'Discoverable', dbus.Boolean(True))
         log.info(f'pairing window OPEN for {self.window_s:.0f}s')
 

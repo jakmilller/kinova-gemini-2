@@ -69,18 +69,27 @@ ROS_SETUP=/opt/ros/jazzy/setup.bash
 VENV=$RUN_HOME/venvs/kinova-gemini
 WORKSPACE=$WORKSPACE
 EOF
-# Let the node join the WiFi network the phone app sends without sudo
-cat > /etc/polkit-1/rules.d/50-robot-kit-wifi.rules <<EOF
-// Written by deploy/thor/install.sh: the robot kit's Bluetooth node joins WiFi from the app
-polkit.addRule(function(action, subject) {
-    if (action.id.indexOf("org.freedesktop.NetworkManager.") == 0 &&
-            subject.user == "$RUN_USER") {
-        return polkit.Result.YES;
-    }
-});
+# Let the node (running as $RUN_USER, with no login session) join the WiFi network the phone
+# app sends. It runs one root-owned helper through sudo: NetworkManager lets only root switch
+# away from a private (one-user) WiFi profile when nobody is logged in. The sudo rule allows
+# exactly that script, without a password, and nothing else.
+install -D -o root -g root -m 755 "$HERE/kit-wifi-join" /usr/local/lib/robot-kit/kit-wifi-join
+SUDOERS=/etc/sudoers.d/robot-kit-wifi
+SUDOERS_TMP="$(mktemp)"
+cat > "$SUDOERS_TMP" <<EOF
+# Written by deploy/thor/install.sh: the robot kit's Bluetooth node joins WiFi from the app
+$RUN_USER ALL=(root) NOPASSWD: /usr/local/lib/robot-kit/kit-wifi-join
 EOF
-chmod 644 /etc/polkit-1/rules.d/50-robot-kit-wifi.rules
-echo "installed polkit rule: $RUN_USER may change WiFi with nmcli"
+# A broken sudoers file can lock everyone out of sudo: check it before putting it in place
+if visudo -cf "$SUDOERS_TMP" >/dev/null; then
+    install -o root -g root -m 440 "$SUDOERS_TMP" "$SUDOERS"
+    echo "installed $SUDOERS: $RUN_USER may run kit-wifi-join as root"
+else
+    echo "error: generated sudoers rule failed visudo check, not installed" >&2
+fi
+rm -f "$SUDOERS_TMP"
+# Older installs used a NetworkManager polkit rule instead; the helper replaces it
+rm -f /etc/polkit-1/rules.d/50-robot-kit-wifi.rules
 
 install -m 755 "$HERE/run_bluetooth_interface.sh" /usr/local/lib/robot-kit/run_bluetooth_interface.sh
 sed "s/@USER@/$RUN_USER/" "$HERE/robot-bluetooth-interface.service" \
