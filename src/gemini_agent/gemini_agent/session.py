@@ -12,8 +12,9 @@ class _Reconfigure(Exception):
     """The config changed. Reload"""
 
 class Session:
-    def __init__(self, cfg, skills, ctx):
+    def __init__(self, cfg, skills, ctx, publish_session_config=None):
         self.cfg = cfg
+        self.publish_session_config = publish_session_config
         self.skills = skills
         self.ctx = ctx
         self.client = ctx.genai_client
@@ -58,6 +59,18 @@ class Session:
 
         return config
 
+    def _log_session_config(self, resumed: bool):
+        """Record exactly what this connection was set up with (prompt, tools, model settings)."""
+        if self.publish_session_config is None:
+            return
+        self.publish_session_config({
+            'model': self.cfg['model']['name'],
+            'resumed': resumed,
+            'system_prompt': self.system_prompt,
+            'tools': [t['declaration'] for t in self.skills.values()],
+            'cfg': self.cfg,
+        })
+
     async def reconfigure_watch_loop(self):
         await self._reconfigure.wait()
         loop = asyncio.get_running_loop()
@@ -79,6 +92,7 @@ class Session:
                 async with self.client.aio.live.connect(
                         model=self.cfg['model']['name'], config=self.live_config()) as s:
                     self.s = s
+                    self._log_session_config(resumed=self.resume_handle is not None)
                     self.emit('session', {'status': 'connected'})
                     await self._run_connection()
             except asyncio.CancelledError:
@@ -123,12 +137,14 @@ class Session:
                 snapshot = await self.ctx.camera.fresh_snapshot(after=self.ctx.camera.now())
                 async with self.send_lock:
                     await self.send_image(snapshot.rgb, reason='user_turn')
+                    sent = self._user_text(text)
                     await self.s.send_client_content(
-                        turns=types.Content(role='user', parts=[types.Part(text=self._user_text(text))]),
+                        turns=types.Content(role='user', parts=[types.Part(text=sent)]),
                         turn_complete=True)
                     self._turn_sent = True
                     self._turn_open = True
-                self.emit('user_text', {'text': text})
+                # text: what the user said; sent: the full turn text the model received
+                self.emit('user_text', {'text': text, 'sent': sent})
 
             #connection torn down by reconfig before turn goes out, save the instruction
             except asyncio.CancelledError:
@@ -158,9 +174,11 @@ class Session:
             calls = msg.tool_call.function_calls or []
             if self.skill_task and not self.skill_task.done():
                 # shouldn't happen with blocking skills
-                await self.s.send_tool_response(function_responses=[
-                    _resp(fc, {'ok': False, 'status': 'rejected',
-                               'message': 'another action is running'}) for fc in calls])
+                rejected = {'ok': False, 'status': 'rejected', 'message': 'another action is running'}
+                for fc in calls:
+                    self.emit('skill_call', {'id': fc.id, 'name': fc.name, 'args': dict(fc.args or {})})
+                    self.emit('skill_result', {'id': fc.id, 'name': fc.name, 'result': rejected})
+                await self.s.send_tool_response(function_responses=[_resp(fc, rejected) for fc in calls])
             else:
                 self.skill_task = asyncio.create_task(self.run_skills(calls))
 
@@ -183,6 +201,9 @@ class Session:
             if content.interrupted:
                 self.emit('interrupted', {})
 
+        if msg.usage_metadata:
+            self.emit('usage', msg.usage_metadata.model_dump(mode='json', exclude_none=True))
+
         if msg.session_resumption_update and msg.session_resumption_update.new_handle:
             self.resume_handle = msg.session_resumption_update.new_handle
 
@@ -197,13 +218,15 @@ class Session:
         responses, interrupted, image = [], False, None
 
         for fc in calls:
-            if interrupted:
-                responses.append(_resp(fc, {'ok': False, 'status': 'skipped',
-                                            'reason': 'an earlier call was interrupted'}))
-                continue
-
             args = dict(fc.args or {})
             self.emit('skill_call', {'id': fc.id, 'name': fc.name, 'args': args})
+
+            if interrupted:
+                skipped = {'ok': False, 'status': 'skipped', 'reason': 'an earlier call was interrupted'}
+                self.emit('skill_result', {'id': fc.id, 'name': fc.name, 'result': skipped})
+                responses.append(_resp(fc, skipped))
+                continue
+
             try:
                 result = await self.skills[fc.name]['fn'](self.ctx, **args)
             except asyncio.CancelledError:
@@ -217,7 +240,8 @@ class Session:
                           'robot': self.ctx.robot.state()}
 
             image = result.pop('_image', image)
-            self.emit('skill_result', {'id': fc.id, 'name': fc.name, 'result': result})
+            # log the response exactly as the model receives it
+            self.emit('skill_result', {'id': fc.id, 'name': fc.name, 'result': _clean(result)})
             responses.append(_resp(fc, result))
 
         async with self.send_lock:
@@ -252,6 +276,10 @@ class Session:
         self.ctx.publish_image(jpeg, image_id, reason)
 
 
+def _clean(result: dict) -> dict:
+    """Drop private (underscore) keys: these never reach the model."""
+    return {k: v for k, v in result.items() if not k.startswith('_')}
+
+
 def _resp(fc, result: dict) -> types.FunctionResponse:
-    clean = {k: v for k, v in result.items() if not k.startswith('_')}
-    return types.FunctionResponse(id=fc.id, name=fc.name, response=clean)
+    return types.FunctionResponse(id=fc.id, name=fc.name, response=_clean(result))

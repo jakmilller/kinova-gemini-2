@@ -64,3 +64,4 @@ ros:
   state_topic: /robot_state
   events_topic: /agent/events
   image_topic: /agent/model_image
+  session_config_topic: /agent/session_config   # latched: prompt, tools, cfg, git version per connection
