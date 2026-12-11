@@ -1,24 +1,33 @@
-"""Tune the drink (cup) attach sequence, one step at a time.
+"""Tune the drink (cup) sequence, one step at a time.
 
 Steps (run --start M through --step N, inclusive):
 
-    1  (move to the CUP_PRESET joint preset if it is set in config.yaml, then) detect
-       ArUco marker MARKER_ID and estimate its full pose with solvePnP; popup shows the
-       marker axes and the approach point
+    1  move to the START_PRESET joint preset, then detect ArUco marker MARKER_ID and
+       find its center from depth; the approach pose is computed here (popup shows the
+       marker and the approach point)
     2  close the gripper to GRIPPER_CLOSE
-    3  move to the approach point (marker center + APPROACH_OFFSET_MARKER, in the marker
-       frame) with the tool z pointing into the marker face (z axes point at each other),
-       keeping the roll the arm already has from the cup preset
+    3  move to the approach point (marker center + APPROACH_OFFSET) with a level tool:
+       the preset's heading is kept, tool z is flattened onto the base XY plane (zero
+       pitch) and tool y is vertical, so the tool ZX plane is parallel to the ground.
+       The marker's orientation is not used.
     4  move straight APPROACH_DIST along the tool axis
-    5  open the gripper by GRIPPER_OPEN_BY
-    6  move up LIFT_Z in base_link z, keeping the current orientation
+    5  open the gripper by GRIPPER_OPEN_BY (grips the mount)
+    6  move up LIFT_Z in base_link z, keeping the current orientation; the joint angles
+       here are remembered for step 9
+    7  move to the DRINK_PRESET joint preset
+    8  wait DRINK_WAIT seconds
+    9  move back to the lifted joint angles from step 6
+   10  move down LIFT_Z in base_link z (cup back on the table)
+   11  close the gripper by GRIPPER_OPEN_BY (releases the mount)
+   12  move straight back RETRACT_DIST along the tool axis
+   13  move to the START_PRESET joint preset
 
     python scratch/drink_test.py --step 1      # detect only (check the popup)
     python scratch/drink_test.py --step 3      # ... through the aligned approach point
     python scratch/drink_test.py               # full sequence
     python scratch/drink_test.py --start 4     # resume after step 3 (no detection needed)
 
---start must be a step that doesn't depend on an earlier detection (anything but 3).
+--start can't be 3 (needs step 1's detection) or 9 (needs step 6's lifted pose).
 
 All tunable numbers are in the TUNING block below.
 """
@@ -44,25 +53,26 @@ from gemini_agent.robot import Robot
 
 # ---------------------------------------------------------------- TUNING ----
 MARKER_ID = 4                  # DICT_4X4_50 id on the cup
-MARKER_SIZE = 0.045            # marker edge length, m (black border to black border)
-CUP_PRESET = 'cup'             # step 1, preset the cup is visible from; skipped if None
-                               # or empty in config.yaml (detect from the current pose)
+START_PRESET = 'home'          # steps 1 and 13: start/end preset, the cup is detected from here
+DRINK_PRESET = 'drink'         # step 7, preset the user drinks at
 TOOL_LENGTH = 0.0              # TCP length set before moving (0 = bare gripper tip)
 
-# approach point = marker center + this offset, in meters, in the MARKER frame:
-#   +x = marker right, +y = marker up (as printed), +z = out of the marker face
-# so z is the standoff in front of the face and x/y slide along the face.
-APPROACH_OFFSET_MARKER = (0.01, 0.045, 0.01)
+# approach point = marker center + this offset, in meters, relative to the level tool:
+#   (forward along tool z, left, up = base +z)
+# so a negative forward value is a standoff in front of the marker.
+APPROACH_OFFSET = (0.0, 0.0, 0.04)
 
-APPROACH_DIST = 0.05           # step 4, m along the tool axis (+ = forward, into the marker)
+APPROACH_DIST = 0.075           # step 4, m along the tool axis (+ = forward, into the marker)
 GRIPPER_CLOSE = 0.97           # step 2, absolute gripper position (0 open .. 1 closed)
 GRIPPER_OPEN_BY = 0.25         # step 5, subtracted from the current gripper position
-LIFT_Z = 0.15                  # step 6, m added to base_link z
+LIFT_Z = 0.15                  # steps 6 and 10, m up (then back down) in base_link z
+DRINK_WAIT = 3.0               # step 8, s held at the drink preset
+RETRACT_DIST = 0.09   # step 12, m backed out along the tool axis
 # ----------------------------------------------------------------------------
 
 PICS = '/home/mcrr-lab/kinova-gemini-2/scratch/pics'
-NUM_STEPS = 6
-START_OK = (1, 2, 4, 5, 6)   # steps that don't need an earlier detection
+NUM_STEPS = 13
+START_OK = tuple(n for n in range(1, NUM_STEPS + 1) if n not in (3, 9))  # 3, 9 need earlier steps
 
 
 def check(res, label):
@@ -81,28 +91,11 @@ def project(p, K):
     return int(round(uv[0])), int(round(uv[1]))
 
 
-def marker_rotation(corners, snap):
-    """Marker orientation in the camera frame (3x3, columns = marker x/y/z) via solvePnP,
-    with +z guaranteed to point out of the face toward the camera. -> (R, rvec, tvec) or None."""
-    h = MARKER_SIZE / 2.0
-    obj = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], np.float32)
-    K = K_matrix(snap)
-    ok, rvec, tvec = cv2.solvePnP(obj, corners.astype(np.float32), K, None,
-                                  flags=cv2.SOLVEPNP_IPPE_SQUARE)
-    if not ok:
-        return None
-    R_cam_marker, _ = cv2.Rodrigues(rvec)
-    if R_cam_marker[2, 2] > 0:   # normal points away from the camera: flip about marker x
-        R_cam_marker = R_cam_marker @ np.diag([1.0, -1.0, -1.0])
-    return R_cam_marker, rvec, tvec
-
-
-def show_detection(snap, corners, rvec, tvec, target_cam, no_popup):
-    """Draw marker axes + approach point, save the image, wait for a key. False = abort."""
+def show_detection(snap, corners, target_cam, no_popup):
+    """Draw the marker + approach point, save the image, wait for a key. False = abort."""
     out = cv2.cvtColor(snap.rgb, cv2.COLOR_RGB2BGR)
     K = K_matrix(snap)
     cv2.aruco.drawDetectedMarkers(out, [corners.reshape(1, 4, 2)], np.array([[MARKER_ID]]))
-    cv2.drawFrameAxes(out, K, None, rvec, tvec, MARKER_SIZE)
 
     m_px = tuple(int(round(c)) for c in corners.mean(axis=0))
     if target_cam[2] > 0:
@@ -128,15 +121,40 @@ def show_detection(snap, corners, rvec, tvec, target_cam, no_popup):
     return key not in (ord('q'), 27)
 
 
+def level_orientation(pose):
+    """The tool orientation of `pose` made level: tool z flattened onto the base XY plane
+    (pitch removed, heading kept) and tool y vertical, with +y up or down whichever is
+    closer to the current roll. -> 3x3 rotation (columns = tool x/y/z in base) or None
+    if tool z points (nearly) straight up or down."""
+    R_cur = Rotation.from_euler('xyz', pose[3:], degrees=True)
+    z = R_cur.as_matrix()[:, 2].copy()
+    z[2] = 0.0
+    n = np.linalg.norm(z)
+    if n < 1e-3:
+        return None
+    z /= n
+    candidates = []
+    for y in (np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, -1.0])):
+        R = Rotation.from_matrix(np.column_stack([np.cross(y, z), y, z]))
+        candidates.append(((R * R_cur.inv()).magnitude(), R))
+    return min(candidates, key=lambda c: c[0])[1].as_matrix()
+
+
+def approach_target(R_level, center_base):
+    """Marker center + APPROACH_OFFSET (forward, left, up) in the level tool's heading."""
+    forward = R_level[:, 2]
+    up = np.array([0.0, 0.0, 1.0])
+    left = np.cross(up, forward)
+    f, l, u = APPROACH_OFFSET
+    return center_base + f * forward + l * left + u * up
+
+
 async def detect_marker(robot, camera, cfg, no_popup):
-    """Optionally park at CUP_PRESET, then -> (marker center (3,), R_base_marker 3x3) in
-    base_link, or None."""
-    if CUP_PRESET and (cfg.get('presets') or {}).get(CUP_PRESET):
-        print(f'  moving to preset {CUP_PRESET!r}')
-        if not check(await robot.move_to_preset(CUP_PRESET), 'move_to_joints'):
-            return None
-    else:
-        print(f'  preset {CUP_PRESET!r} not set - detecting from the current pose')
+    """Park at START_PRESET, detect the marker, and compute the approach pose.
+    -> (position (3,), theta (3,) Kortex extrinsic XYZ deg) in base_link, or None."""
+    print(f'  moving to preset {START_PRESET!r}')
+    if not check(await robot.move_to_preset(START_PRESET), 'move_to_joints'):
+        return None
 
     snap = await camera.fresh_snapshot()
     corners, found = detect(snap.rgb, MARKER_ID)
@@ -147,55 +165,41 @@ async def detect_marker(robot, camera, cfg, no_popup):
     if center_cam is None:
         print('  marker found but no valid depth on it')
         return None
-    pnp = marker_rotation(corners, snap)
-    if pnp is None:
-        print('  solvePnP failed')
-        return None
-    R_cam_marker, rvec, tvec = pnp
-
-    R_base_cam = snap.T_base_proj[:3, :3]
-    R_base_marker = R_base_cam @ R_cam_marker
     center_base = to_base(center_cam, snap)
-    target_cam = center_cam + R_cam_marker @ np.array(APPROACH_OFFSET_MARKER)
 
-    normal = R_base_marker[:, 2]
-    tilt = np.degrees(np.arccos(np.clip(normal[2], -1, 1)))
+    pose = robot.current_pose()
+    R_level = level_orientation(pose)
+    if R_level is None:
+        print('  tool z points straight up/down at this pose - no heading to keep')
+        return None
+    position = approach_target(R_level, center_base)
+    theta = Rotation.from_matrix(R_level).as_euler('xyz', degrees=True)
+    T_proj_base = np.linalg.inv(snap.T_base_proj)
+    target_cam = (T_proj_base @ np.append(position, 1.0))[:3]
+
+    z_cur = Rotation.from_euler('xyz', pose[3:], degrees=True).as_matrix()[:, 2]
+    pitch = np.degrees(np.arcsin(np.clip(z_cur[2], -1, 1)))
     print(f'  marker  cam {fmt(center_cam)}  base {fmt(center_base)}')
-    print(f'  pnp center cam {fmt(tvec.flatten())}  '
-          f'(depth - pnp range {np.linalg.norm(center_cam) - np.linalg.norm(tvec):+.4f} m)')
-    print(f'  marker normal (base) {fmt(normal)}  ({tilt:.1f} deg from base +z)')
-    if not show_detection(snap, corners, rvec, tvec, target_cam, no_popup):
+    print(f'  tool z pitch at this pose {pitch:+.1f} deg (leveled to 0)')
+    if not show_detection(snap, corners, target_cam, no_popup):
         print('  aborted')
         return None
-    return center_base, R_base_marker
-
-
-def aligned_pose(robot, center_base, R_base_marker):
-    """Approach point + Euler angles (Kortex extrinsic XYZ, deg): the current orientation,
-    tilted by the smallest rotation that points tool z at -marker z. Roll is left alone."""
-    pose = robot.current_pose()
-    R_cur = Rotation.from_euler('xyz', pose[3:], degrees=True)
-    z_cur, z_tgt = R_cur.as_matrix()[:, 2], -R_base_marker[:, 2]
-    axis = np.cross(z_cur, z_tgt)
-    angle = np.arctan2(np.linalg.norm(axis), np.dot(z_cur, z_tgt))
-    tilt = Rotation.from_rotvec(axis / max(np.linalg.norm(axis), 1e-9) * angle)
-    position = center_base + R_base_marker @ np.array(APPROACH_OFFSET_MARKER)
-    theta = (tilt * R_cur).as_euler('xyz', degrees=True)
-    return pose, position, theta
+    return position, theta
 
 
 async def approach(robot, found):
-    center_base, R_base_marker = found
-    pose, position, theta = aligned_pose(robot, center_base, R_base_marker)
+    position, theta = found
+    pose = robot.current_pose()
     print(f'  current tool {fmt(pose[:3])}  theta {fmt(pose[3:])}')
     print(f'  target  tool {fmt(position)}  theta {fmt(theta)}')
     print(f'  delta {fmt(position - np.array(pose[:3]))}')
     if not check(await robot.move_to_pose(*position, *theta), 'move_to_pose'):
         return False
     reached = robot.current_pose()
-    z_now = Rotation.from_euler('xyz', reached[3:], degrees=True).as_matrix()[:, 2]
-    err = np.degrees(np.arccos(np.clip(np.dot(z_now, -R_base_marker[:, 2]), -1, 1)))
-    print(f'  reached {fmt(reached[:3])}  tool z vs -marker z: {err:.1f} deg')
+    R_now = Rotation.from_euler('xyz', reached[3:], degrees=True).as_matrix()
+    y_err = np.degrees(np.arccos(np.clip(abs(R_now[2, 1]), -1, 1)))
+    print(f'  reached {fmt(reached[:3])}  (error {fmt(np.array(reached[:3]) - position)})  '
+          f'tool y vs vertical: {y_err:.1f} deg')
     return True
 
 
@@ -208,10 +212,16 @@ async def gripper_by(robot, delta):
 
 
 async def lift(robot, dz):
+    """Move dz in base_link z, keeping the current orientation."""
     pose = robot.current_pose()
     target = np.array(pose[:3]) + np.array([0.0, 0.0, dz])
     print(f'  {fmt(pose[:3])} -> {fmt(target)}')
     return check(await robot.move_to_pose(*target, *pose[3:]), 'move_to_pose')
+
+
+async def wait(seconds):
+    await asyncio.sleep(seconds)
+    return True
 
 
 async def run(robot, camera, cfg, args):
@@ -220,6 +230,17 @@ async def run(robot, camera, cfg, args):
     async def detect_into():
         found['marker'] = await detect_marker(robot, camera, cfg, args.no_popup)
         return found['marker'] is not None
+
+    async def lift_and_remember():
+        if not await lift(robot, LIFT_Z):
+            return False
+        found['lifted'] = robot.joint_angles()
+        print(f'  lifted joints {found["lifted"]}')
+        return True
+
+    async def back_to_lifted():
+        print(f'  -> {found["lifted"]}')
+        return check(await robot.move_to_joints(found['lifted']), 'move_to_joints')
 
     steps = {
         1: (f'detect marker {MARKER_ID}', detect_into, None),
@@ -230,7 +251,18 @@ async def run(robot, camera, cfg, args):
             lambda: robot.move_straight(APPROACH_DIST), 'move_straight'),
         5: (f'open gripper by {GRIPPER_OPEN_BY:.2f}',
             lambda: gripper_by(robot, -GRIPPER_OPEN_BY), None),
-        6: (f'move up {LIFT_Z:+.3f} m', lambda: lift(robot, LIFT_Z), None),
+        6: (f'move up {LIFT_Z:+.3f} m', lift_and_remember, None),
+        7: (f'move to preset {DRINK_PRESET!r}',
+            lambda: robot.move_to_preset(DRINK_PRESET), 'move_to_joints'),
+        8: (f'wait {DRINK_WAIT:.1f} s', lambda: wait(DRINK_WAIT), None),
+        9: ('move back to the lifted pose', back_to_lifted, None),
+        10: (f'move down {LIFT_Z:+.3f} m', lambda: lift(robot, -LIFT_Z), None),
+        11: (f'close gripper by {GRIPPER_OPEN_BY:.2f}',
+             lambda: gripper_by(robot, GRIPPER_OPEN_BY), None),
+        12: (f'move straight {-RETRACT_DIST:+.3f} m',
+             lambda: robot.move_straight(-RETRACT_DIST), 'move_straight'),
+        13: (f'move to preset {START_PRESET!r}',
+             lambda: robot.move_to_preset(START_PRESET), 'move_to_joints'),
     }
 
     print(f'set tool length {TOOL_LENGTH:.3f} m')

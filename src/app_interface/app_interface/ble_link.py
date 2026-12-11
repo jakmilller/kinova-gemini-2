@@ -32,28 +32,6 @@ class BleCentralLink:
         # statuses would garble the phone's reassembly. Lock waiters are served in order.
         self._send_lock = asyncio.Lock()
 
-    # async def _find_phone(self):
-        # devices = await BleakScanner.discover(timeout = SCAN_TIMEOUT, return_adv = True)
-        # name_match = None
-        # uuid_match = None
-
-        # for addr, (dev, adv) in devices.items():
-        #     uuids = [u.lower() for u in (adv.service_uuids or [])]
-        #     name = dev.name or adv.local_name or "(no name)"
-        #     dbg_ble(f"  {addr} rssi = {adv.rssi:>4} name = {name!r} uuids = {uuids}")
-
-        #     if self._service_uuid.lower() in uuids: 
-        #         uuid_match = dev
-        #     elif self._device_name and self._device_name.lower() in name.lower():
-        #         name_match = dev
-
-        # match = uuid_match or name_match
-
-        # if match is None:
-        #     dbg_ble("No matching device. Is the phone app open and in the foreground? Is it advertising the right uuid? is bluetooth on for the phone and the computer?")
-
-        # return match
-
     async def _find_phone(self):
             seen = set()
     
@@ -133,7 +111,7 @@ class BleCentralLink:
             try:
                 device = await self._find_phone()
                 if device is None:
-                    dbg_ble(f"Retrying to find phone...")
+                    dbg_ble("Retrying to find phone...")
                     await asyncio.sleep(RECONNECT_DELAY)
                     continue
 

@@ -1,8 +1,4 @@
 #include "kortex_controller/controller.hpp"
-#include <rclcpp_action/rclcpp_action.hpp>
-#include "ros2_interfaces/action/move_to_pose.hpp"
-#include "ros2_interfaces/action/move_to_joints.hpp"
-#include "ros2_interfaces/action/command_gripper.hpp"
 
 using namespace std::placeholders;
 
@@ -13,11 +9,15 @@ Controller::Controller() : Node("kortex_controller")
     this->declare_parameter("robot_ip", "192.168.77.10");
     this->declare_parameter("username", "admin");
     this->declare_parameter("password", "admin");
-    this->declare_parameter("config_path", std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + "/kinova-gemini/config.yaml");
 
     this->declare_parameter("ik_attempts", 50);
     this->declare_parameter("ik_position_tolerance_m", 0.005);
     this->declare_parameter("ik_orientation_tolerance_deg", 2.0);
+    // IK solutions are ranked by sum(weight_i * |delta joint_i|); heavier proximal joints
+    // favour solutions that swing the whole arm less
+    this->declare_parameter("ik_joint_weights", std::vector<double>{4.0, 3.0, 3.0, 3.0, 1.0, 1.0, 1.0});
+    // IK restart seeds = measured joint angles + uniform(-spread, +spread) per joint, degrees
+    this->declare_parameter("ik_seed_spread_deg", 20.0);
 
     // z of the bare gripper's TCP in the Kortex tool configuration; written to the arm at startup
     this->declare_parameter("bare_tool_z", 0.22);
@@ -25,7 +25,7 @@ Controller::Controller() : Node("kortex_controller")
     // ServoToTarget: twist = kp * vector + kd * d(vector)/dt, capped at max speed
     this->declare_parameter("servo_kp", 1.0);
     this->declare_parameter("servo_kd", 0.0);
-    this->declare_parameter("servo_max_speed", 0.10);
+    this->declare_parameter("servo_max_speed", 0.04);
     this->declare_parameter("servo_vector_timeout_s", 0.5);
     this->declare_parameter("servo_timeout_s", 60.0);
 
@@ -33,6 +33,8 @@ Controller::Controller() : Node("kortex_controller")
     mIKAttempts = std::max(1, static_cast<int>(this->get_parameter("ik_attempts").as_int()));
     mIKPositionTol = this->get_parameter("ik_position_tolerance_m").as_double();
     mIKOrientationTol = this->get_parameter("ik_orientation_tolerance_deg").as_double();
+    mIKJointWeights = this->get_parameter("ik_joint_weights").as_double_array();
+    mIKSeedSpreadDeg = this->get_parameter("ik_seed_spread_deg").as_double();
     mServoKp = this->get_parameter("servo_kp").as_double();
     mServoKd = this->get_parameter("servo_kd").as_double();
     mServoMaxSpeed = this->get_parameter("servo_max_speed").as_double();
@@ -55,14 +57,13 @@ Controller::Controller() : Node("kortex_controller")
     session_manager->CreateSession(create_session_info);
 
     mBase = new k_api::Base::BaseClient(mRouter);
-    mBaseCyclic = new k_api::BaseCyclic::BaseCyclicClient(mRouter);
     mControlConfig = new k_api::ControlConfig::ControlConfigClient(mRouter);
 
     // --- Action notifications ---
     // the arm reports every action's start/end/abort here, with the reason for an abort
     // (joint limit, singularity, self-collision, protection zone, ...)
     try {
-        mActionNotifHandle = mBase->OnNotificationActionTopic(
+        mBase->OnNotificationActionTopic(
             [this](k_api::Base::ActionNotification n) { onActionNotification(n); },
             k_api::Common::NotificationOptions());
     } catch (std::exception& ex) {
@@ -92,6 +93,12 @@ Controller::Controller() : Node("kortex_controller")
         std::bind(&Controller::handle_straight_cancel, this, _1),
         std::bind(&Controller::handle_straight_accepted, this, _1));
 
+    this->MoveLinearServer = rclcpp_action::create_server<ros2_interfaces::action::MoveLinear>(
+        this, "move_linear",
+        std::bind(&Controller::handle_linear_goal, this, _1, _2),
+        std::bind(&Controller::handle_linear_cancel, this, _1),
+        std::bind(&Controller::handle_linear_accepted, this, _1));
+
     this->MoveToJointsServer = rclcpp_action::create_server<ros2_interfaces::action::MoveToJoints>(
         this, "move_to_joints",
         std::bind(&Controller::handle_joints_goal, this, _1, _2),
@@ -110,9 +117,7 @@ Controller::Controller() : Node("kortex_controller")
         std::bind(&Controller::handle_servo_cancel, this, _1),
         std::bind(&Controller::handle_servo_accepted, this, _1));
 
-    // --- Service Servers ---
-    this->ComputeIKService = this->create_service<ros2_interfaces::srv::ComputeIK>(
-        "compute_ik", std::bind(&Controller::handleComputeIK, this, _1, _2));
+    // --- Service Server ---
     this->SetToolLengthService = this->create_service<ros2_interfaces::srv::SetToolLength>(
         "set_tool_length", std::bind(&Controller::handleSetToolLength, this, _1, _2));
 
@@ -125,10 +130,6 @@ Controller::Controller() : Node("kortex_controller")
     // --- Subscribers ---
     SubStop = this->create_subscription<std_msgs::msg::Empty>(
         "/stop", 10, std::bind(&Controller::handleStop, this, _1));
-
-    // open-loop joint speed command: 7 values in deg/s, all zeros halts the arm
-    SubJointVelocity = this->create_subscription<std_msgs::msg::Float64MultiArray>(
-        "/joint_velocity", 10, std::bind(&Controller::handleJointVelocity, this, _1));
 
     // ServoToTarget's target: vector from the TCP to the target, base frame, meters
     SubServoVector = this->create_subscription<geometry_msgs::msg::Vector3Stamped>(
@@ -186,6 +187,24 @@ rclcpp_action::CancelResponse Controller::handle_straight_cancel(const std::shar
 }
 void Controller::handle_straight_accepted(const std::shared_ptr<GoalHandleMoveStraight> goal_handle) {
     std::thread{std::bind(&Controller::execute_straight, this, std::placeholders::_1), goal_handle}.detach();
+}
+
+// Move Linear Callbacks
+rclcpp_action::GoalResponse Controller::handle_linear_goal(const rclcpp_action::GoalUUID &, std::shared_ptr<const MoveLinear::Goal>) {
+
+    if (mFreeMove) {
+        RCLCPP_WARN(this->get_logger(), "Rejecting goal: arm is in free-move");
+        return rclcpp_action::GoalResponse::REJECT;
+    }
+
+    mStopRequested = false;
+    return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+}
+rclcpp_action::CancelResponse Controller::handle_linear_cancel(const std::shared_ptr<GoalHandleMoveLinear>) {
+    return rclcpp_action::CancelResponse::ACCEPT;
+}
+void Controller::handle_linear_accepted(const std::shared_ptr<GoalHandleMoveLinear> goal_handle) {
+    std::thread{std::bind(&Controller::execute_linear, this, std::placeholders::_1), goal_handle}.detach();
 }
 
 // Move to Joints Callbacks
@@ -355,44 +374,6 @@ void Controller::handleFreeMove(const std_msgs::msg::Bool::SharedPtr msg)
 }
 
 
-void Controller::handleJointVelocity(const std_msgs::msg::Float64MultiArray::SharedPtr msg)
-{
-    if (msg->data.size() != 7) {
-        RCLCPP_ERROR(this->get_logger(), "/joint_velocity needs 7 values, got %zu", msg->data.size());
-        return;
-    }
-
-    if (mFreeMove) {
-        RCLCPP_WARN(this->get_logger(), "Rejecting, arm is in free-move");
-        return ;
-    }
-
-    // Kortex latches the last speed command, so all-zeros is how the caller stops the arm
-    bool all_zero = true;
-    for (double v : msg->data) {
-        if (v != 0.0) { all_zero = false; break; }
-    }
-
-    std::lock_guard<std::mutex> lock(mApiMutex);
-    try {
-        if (all_zero) {
-            mBase->Stop();
-            return;
-        }
-
-        k_api::Base::JointSpeeds speeds;
-        for (int i = 0; i < 7; ++i) {
-            auto s = speeds.add_joint_speeds();
-            s->set_joint_identifier(i);
-            s->set_value(static_cast<float>(msg->data[i]));
-        }
-        // runs until the next command or a Stop
-        mBase->SendJointSpeedsCommand(speeds);
-    } catch (std::exception& ex) {
-        RCLCPP_ERROR(this->get_logger(), "Kortex error on /joint_velocity: %s", ex.what());
-    }
-}
-
 
 void Controller::handleServoVector(const geometry_msgs::msg::Vector3Stamped::SharedPtr msg)
 {
@@ -434,28 +415,16 @@ void Controller::onActionNotification(const k_api::Base::ActionNotification& n)
     {
         std::lock_guard<std::mutex> lock(mActionEventMutex);
         ++mActionEventSeq;
-        mLastActionEvent = desc;
         if (abort) {
             mLastAbortSeq = mActionEventSeq;
             mLastAbortDetail = desc;
         }
+        if (n.action_event() == k_api::Base::ACTION_END) mLastEndSeq = mActionEventSeq;
     }
-
-    if (abort) RCLCPP_ERROR(this->get_logger(), "Kortex action event: %s", desc.c_str());
-    else       RCLCPP_INFO(this->get_logger(), "Kortex action event: %s", desc.c_str());
+    // not logged here: the polling loop reports aborts and early ends for the action it waits on
+    RCLCPP_DEBUG(this->get_logger(), "Kortex action event: %s", desc.c_str());
 }
 
-
-std::string Controller::describeArmState()
-{
-    // call with mApiMutex held
-    try {
-        auto s = mBase->GetArmState();
-        return k_api::Common::ArmState_Name(s.active_state());
-    } catch (std::exception& ex) {
-        return std::string("unknown (") + ex.what() + ")";
-    }
-}
 
 
 template<typename ActionT>
@@ -465,9 +434,7 @@ Controller::PollOutcome Controller::pollUntilCartesianTarget(
 {
     // to check to see when the robot has moved where we wanted it to go
     const auto start = std::chrono::steady_clock::now();
-    auto last_report = start;
-    double start_dist = -1.0, last_report_dist = -1.0;
-    bool stall_reported = false;
+    std::chrono::steady_clock::time_point ended_at{};   // when Kortex reported ACTION_END (0 = not yet)
 
     while (rclcpp::ok()) {
         if (goal_handle->is_canceling()) {
@@ -496,19 +463,16 @@ Controller::PollOutcome Controller::pollUntilCartesianTarget(
             }
         }
         if (!abort_msg.empty()) {
-            message_out = abort_msg;
             k_api::Base::Pose current;
-            std::string arm_state;
             {
                 std::lock_guard<std::mutex> lock(mApiMutex);
                 current = mBase->GetMeasuredCartesianPose();
-                arm_state = describeArmState();
             }
             const double dist = sqrt(pow(target_x - current.x(), 2) + pow(target_y - current.y(), 2) + pow(target_z - current.z(), 2));
-            RCLCPP_ERROR(this->get_logger(),
-                         "%s %s | stopped %.3f m from target, at (%.3f, %.3f, %.3f | %.1f, %.1f, %.1f), arm state %s",
-                         label, message_out.c_str(), dist, current.x(), current.y(), current.z(),
-                         current.theta_x(), current.theta_y(), current.theta_z(), arm_state.c_str());
+            char buf[256];
+            snprintf(buf, sizeof(buf), "%s, %.3f m short", abort_msg.c_str(), dist);
+            message_out = buf;
+            RCLCPP_ERROR(this->get_logger(), "%s: %s", label, buf);
             return PollOutcome::ABORTED;
         }
 
@@ -526,53 +490,35 @@ Controller::PollOutcome Controller::pollUntilCartesianTarget(
 
         const auto now = std::chrono::steady_clock::now();
         const double elapsed = std::chrono::duration<double>(now - start).count();
-        if (start_dist < 0.0) { start_dist = dist; last_report_dist = dist; }
 
-        // progress once a second, and a one-time warning if the arm has stopped short
-        if (std::chrono::duration<double>(now - last_report).count() >= 1.0) {
-            const double moved = last_report_dist - dist;
-            RCLCPP_INFO(this->get_logger(), "%s: %.1f s, %.3f m to go (started %.3f m away, %+.3f m in the last second)",
-                        label, elapsed, dist, start_dist, moved);
-            if (std::fabs(moved) < 0.002 && !stall_reported) {
-                stall_reported = true;
-                std::string arm_state, last_event;
-                {
-                    std::lock_guard<std::mutex> lock(mApiMutex);
-                    arm_state = describeArmState();
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mActionEventMutex);
-                    last_event = mLastActionEvent.empty() ? "(none)" : mLastActionEvent;
-                }
-                RCLCPP_WARN(this->get_logger(),
-                            "%s: arm is not moving, %.3f m short. Arm state %s, last Kortex action event: %s",
-                            label, dist, arm_state.c_str(), last_event.c_str());
+        // Kortex says the action finished but the arm is still short (e.g. at the edge of its
+        // reach): give the measured pose a moment to catch up, then fail instead of waiting out
+        // the timeout
+        bool ended;
+        {
+            std::lock_guard<std::mutex> lock(mActionEventMutex);
+            ended = mLastEndSeq > events_since;
+        }
+        if (ended) {
+            if (ended_at.time_since_epoch().count() == 0) ended_at = now;
+            if (std::chrono::duration<double>(now - ended_at).count() > 0.5) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "arm finished the move %.3f m short of the target", dist);
+                message_out = buf;
+                RCLCPP_ERROR(this->get_logger(), "%s: %s", label, buf);
+                return PollOutcome::ABORTED;
             }
-            last_report = now;
-            last_report_dist = dist;
         }
 
         if (timeout_s > 0.0 && elapsed > timeout_s) {
-            std::string arm_state, last_event;
             {
                 std::lock_guard<std::mutex> lock(mApiMutex);
-                arm_state = describeArmState();
                 mBase->Stop();
             }
-            {
-                std::lock_guard<std::mutex> lock(mActionEventMutex);
-                last_event = mLastActionEvent.empty() ? "(none)" : mLastActionEvent;
-            }
-            RCLCPP_ERROR(this->get_logger(),
-                         "%s timed out after %.1f s - stopping the arm. Target (%.3f, %.3f, %.3f), at "
-                         "(%.3f, %.3f, %.3f | %.1f, %.1f, %.1f), %.3f m short (started %.3f m away). "
-                         "Arm state %s, last Kortex action event: %s",
-                         label, elapsed, target_x, target_y, target_z,
-                         current.x(), current.y(), current.z(),
-                         current.theta_x(), current.theta_y(), current.theta_z(),
-                         dist, start_dist, arm_state.c_str(), last_event.c_str());
-            message_out = "timed out after " + std::to_string(static_cast<int>(elapsed)) + " s, "
-                        + std::to_string(dist).substr(0, 5) + " m short; last arm event: " + last_event;
+            char buf[128];
+            snprintf(buf, sizeof(buf), "timed out after %.0f s, %.3f m short", elapsed, dist);
+            message_out = buf;
+            RCLCPP_ERROR(this->get_logger(), "%s: %s", label, buf);
             return PollOutcome::TIMED_OUT;
         }
 
@@ -593,12 +539,15 @@ double Controller::angularDelta(double from_deg, double to_deg)
 }
 
 
-double Controller::jointMotionCost(const k_api::Base::JointAngles& from, const k_api::Base::JointAngles& to)
+double Controller::jointMotionCost(const k_api::Base::JointAngles& from, const k_api::Base::JointAngles& to,
+                                   const std::vector<double>* weights)
 {
-    // total joint travel in degrees, taking the short way around for continuous joints
+    // joint travel in degrees, taking the short way around for continuous joints; each joint's
+    // travel is scaled by its weight when weights are given (missing entries weigh 1)
     double cost = 0.0;
     for (int i = 0; i < from.joint_angles_size() && i < to.joint_angles_size(); ++i) {
-        cost += std::fabs(angularDelta(from.joint_angles(i).value(), to.joint_angles(i).value()));
+        const double w = (weights && i < static_cast<int>(weights->size())) ? (*weights)[i] : 1.0;
+        cost += w * std::fabs(angularDelta(from.joint_angles(i).value(), to.joint_angles(i).value()));
     }
     return cost;
 }
@@ -676,15 +625,19 @@ bool Controller::solveIK(const k_api::Base::Pose& target, k_api::Base::JointAngl
         g->set_value(measured.joint_angles(i).value());
     }
 
-    std::uniform_real_distribution<double> full_circle(0.0, 360.0);
+    // seeds stay near the measured configuration: uniform full-circle seeds land all over the
+    // 7-DOF null space, so even the cheapest of them could be a large reconfiguration
+    std::uniform_real_distribution<double> spread(-mIKSeedSpreadDeg, mIKSeedSpreadDeg);
     std::vector<std::pair<double, k_api::Base::JointAngles>> candidates;
     std::string last_error;
 
     for (int attempt = 0; attempt < mIKAttempts; ++attempt) {
         if (attempt > 0) {
-            // random restart - the measured configuration is only tried once
+            // random restart near the measured configuration - the exact one is only tried once
             for (int i = 0; i < joint_count; ++i) {
-                guess->mutable_joint_angles(i)->set_value(static_cast<float>(full_circle(mRng)));
+                double v = std::fmod(measured.joint_angles(i).value() + spread(mRng), 360.0);
+                if (v < 0.0) v += 360.0;
+                guess->mutable_joint_angles(i)->set_value(static_cast<float>(v));
             }
         }
 
@@ -698,7 +651,7 @@ bool Controller::solveIK(const k_api::Base::Pose& target, k_api::Base::JointAngl
         }
         if (solution.joint_angles_size() < joint_count) continue;
 
-        double cost = jointMotionCost(measured, solution);
+        double cost = jointMotionCost(measured, solution, &mIKJointWeights);
 
         // drop duplicates of a branch we already have
         bool duplicate = false;
@@ -730,38 +683,14 @@ bool Controller::solveIK(const k_api::Base::Pose& target, k_api::Base::JointAngl
         }
         if (!poseMatches(reached, target)) continue;
 
-        RCLCPP_INFO(this->get_logger(),
-                    "IK: %zu distinct solutions from %d attempts, chose one with %.1f deg of total joint motion",
-                    candidates.size(), mIKAttempts, candidate.first);
+        RCLCPP_INFO(this->get_logger(), "IK: %.0f deg joint motion (weighted %.0f, %zu solutions)",
+                    jointMotionCost(measured, candidate.second), candidate.first, candidates.size());
         ik_solution_out = candidate.second;
         return true;
     }
 
     error_out = "no IK solution reached the target pose (" + std::to_string(candidates.size()) + " candidates rejected)";
     return false;
-}
-
-
-// --- Compute IK Service ---
-void Controller::handleComputeIK(
-    const std::shared_ptr<ros2_interfaces::srv::ComputeIK::Request> request,
-    std::shared_ptr<ros2_interfaces::srv::ComputeIK::Response> response)
-{
-    k_api::Base::Pose target;
-    target.set_x(request->x);
-    target.set_y(request->y);
-    target.set_z(request->z);
-    target.set_theta_x(request->theta_x);
-    target.set_theta_y(request->theta_y);
-    target.set_theta_z(request->theta_z);
-
-    k_api::Base::JointAngles ik_solution;
-    std::string ik_error;
-    response->success = solveIK(target, ik_solution, ik_error);
-
-    if (!response->success) {
-        RCLCPP_ERROR(this->get_logger(), "ComputeIK failed: %s", ik_error.c_str());
-    }
 }
 
 
@@ -876,7 +805,7 @@ void Controller::execute_gripper(const std::shared_ptr<GoalHandleCommandGripper>
         }
         
         // intentionally not qualifying success as reaching the targegt position, because the gripper may have closed around an object and not reached the target
-        RCLCPP_INFO(this->get_logger(), "Gripper command executed: current=%.2f, target=%.2f", current_position, target_position);
+        RCLCPP_INFO(this->get_logger(), "gripper -> %.2f (at %.2f)", target_position, current_position);
 
         char position_msg[32];
         snprintf(position_msg, sizeof(position_msg), "gripper at %.2f", current_position);
@@ -937,7 +866,7 @@ void Controller::execute_straight(const std::shared_ptr<GoalHandleMoveStraight> 
             mBase->ExecuteAction(action);
         }
 
-        RCLCPP_INFO(this->get_logger(), "Moving %.3f m along tool +Z", goal->distance);
+        RCLCPP_INFO(this->get_logger(), "move_straight %+.3f m", goal->distance);
 
         const double timeout_s = 5;
 
@@ -957,11 +886,86 @@ void Controller::execute_straight(const std::shared_ptr<GoalHandleMoveStraight> 
             return;
         }
 
-        RCLCPP_INFO(this->get_logger(), "Straight-line movement complete");
         result->success = true;
         goal_handle->succeed(result);
     } catch (k_api::KDetailedException& ex) {
         RCLCPP_ERROR(this->get_logger(), "Kortex Error during MoveStraight (Tool Z Axis): %s", ex.what());
+        result->success = false;
+        result->message = std::string("Kortex error: ") + ex.what();
+        goal_handle->abort(result);
+    }
+}
+
+// --- Move Linear Action Execution ---
+void Controller::execute_linear(const std::shared_ptr<GoalHandleMoveLinear> goal_handle)
+{
+    /*
+    Straight-line Cartesian move by a base-frame offset, keeping the current orientation. Kortex
+    plans the line itself (reach_pose), unlike move_to_pose, which goes through IK and a joint-space
+    move. A straight line can stop partway at a joint limit or singularity, so keep these moves short.
+    */
+    const auto goal = goal_handle->get_goal();
+    auto result = std::make_shared<ros2_interfaces::action::MoveLinear::Result>();
+
+    k_api::Base::Pose current;
+    try {
+        std::lock_guard<std::mutex> lock(mApiMutex);
+        current = mBase->GetMeasuredCartesianPose();
+    } catch (std::exception& ex) {
+        RCLCPP_ERROR(this->get_logger(), "Kortex Error reading pose for MoveLinear: %s", ex.what());
+        result->success = false;
+        result->message = std::string("Kortex error: ") + ex.what();
+        goal_handle->abort(result);
+        return;
+    }
+
+    const double tx = current.x() + goal->dx;
+    const double ty = current.y() + goal->dy;
+    const double tz = current.z() + goal->dz;
+
+    k_api::Base::Action action;
+    action.set_name("MoveLinear (Base Frame)");
+    auto* pose = action.mutable_reach_pose()->mutable_target_pose();
+    pose->set_x(tx);
+    pose->set_y(ty);
+    pose->set_z(tz);
+    pose->set_theta_x(current.theta_x());
+    pose->set_theta_y(current.theta_y());
+    pose->set_theta_z(current.theta_z());
+
+    try {
+        const uint64_t events_since = actionEventSeq();
+        {
+            std::lock_guard<std::mutex> lock(mApiMutex);
+            mBase->ExecuteAction(action);
+        }
+
+        const double dist = sqrt(goal->dx * goal->dx + goal->dy * goal->dy + goal->dz * goal->dz);
+        RCLCPP_INFO(this->get_logger(), "move_linear (%+.3f, %+.3f, %+.3f) m", goal->dx, goal->dy, goal->dz);
+
+        // 5 s like move_straight, plus time for longer moves
+        const double timeout_s = 5.0 + 20.0 * dist;
+
+        std::string poll_message;
+        auto outcome = pollUntilCartesianTarget<MoveLinear>(goal_handle, tx, ty, tz, "MoveLinear (Base Frame)", timeout_s, poll_message, events_since);
+
+        result->message = poll_message;
+
+        if (outcome == PollOutcome::CANCELLED) {
+            result->success = false;
+            goal_handle->canceled(result);
+            return;
+        }
+        if (outcome != PollOutcome::REACHED) {
+            result->success = false;
+            goal_handle->abort(result); // canceled() is only valid after a cancel request
+            return;
+        }
+
+        result->success = true;
+        goal_handle->succeed(result);
+    } catch (k_api::KDetailedException& ex) {
+        RCLCPP_ERROR(this->get_logger(), "Kortex Error during MoveLinear (Base Frame): %s", ex.what());
         result->success = false;
         result->message = std::string("Kortex error: ") + ex.what();
         goal_handle->abort(result);
@@ -976,7 +980,7 @@ void Controller::execute_joints(const std::shared_ptr<GoalHandleMoveToJoints> go
 
     std::vector<double> target_joints;
 
-    RCLCPP_INFO(this->get_logger(), "Moving to desired joint configuration...");
+    RCLCPP_INFO(this->get_logger(), "move_to_joints");
 
     if (goal->joint_angles.size() < 7) { // sanity check
         RCLCPP_ERROR(this->get_logger(), "Joint target has invalid joint count: %zu (expected 7)", goal->joint_angles.size());
@@ -1086,11 +1090,6 @@ void Controller::execute_joints(const std::shared_ptr<GoalHandleMoveToJoints> go
             return;
         }
 
-        RCLCPP_INFO(this->get_logger(), "Joint movement complete. Joint angles: (%.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f)",
-            current_joints.joint_angles(0).value(), current_joints.joint_angles(1).value(),
-            current_joints.joint_angles(2).value(), current_joints.joint_angles(3).value(),
-            current_joints.joint_angles(4).value(), current_joints.joint_angles(5).value(),
-            current_joints.joint_angles(6).value());
         result->success = true;
         result->message = "reached";
         goal_handle->succeed(result);
@@ -1142,7 +1141,7 @@ void Controller::execute_pose(const std::shared_ptr<GoalHandleMoveToPose> goal_h
             mBase->ExecuteAction(action);
         }
 
-        RCLCPP_INFO(this->get_logger(), "Moving to pose target: (%.3f, %.3f, %.3f | %.1f, %.1f, %.1f)",
+        RCLCPP_INFO(this->get_logger(), "move_to_pose (%.3f, %.3f, %.3f | %.0f, %.0f, %.0f)",
                     goal->x, goal->y, goal->z, goal->theta_x, goal->theta_y, goal->theta_z);
 
         std::string poll_message;
@@ -1183,7 +1182,6 @@ void Controller::execute_pose(const std::shared_ptr<GoalHandleMoveToPose> goal_h
             return;
         }
 
-        RCLCPP_INFO(this->get_logger(), "Pose target reached.");
         result->success = true;
         goal_handle->succeed(result);
     } catch (k_api::KDetailedException& ex) {
@@ -1323,7 +1321,7 @@ void Controller::execute_servo(const std::shared_ptr<GoalHandleServoToTarget> go
         twist->set_linear_x(static_cast<float>(v[0]));
         twist->set_linear_y(static_cast<float>(v[1]));
         twist->set_linear_z(static_cast<float>(v[2]));
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+        RCLCPP_DEBUG_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
             "Servo: %.3f m to go, vector (%.3f, %.3f, %.3f), twist (%.3f, %.3f, %.3f) m/s",
             dist, e[0], e[1], e[2], v[0], v[1], v[2]);
 

@@ -2,32 +2,29 @@
 
 Steps (run --start M through --step N, inclusive):
 
-    1  move to the 'holster' joint preset
+    1  move to the 'holster' joint preset, then close the gripper fully (1.0)
     2  detect ArUco marker MARKER_ID; popup shows the marker center and the estimated
-       attachment point (marker center + ATTACH_OFFSET_CAM)
-    3  move the tool to the attachment point raised HOVER_Z in base_link z, keeping the
-       current orientation
-    4  move straight APPROACH_DIST along the tool axis
+       attachment point (marker center + ATTACH_OFFSET_TOOL)
+    3  move the tool to the attachment point, keeping the current orientation
+    4  descend APPROACH_DIST in base_link z, keeping the current orientation (IK move)
     5  open the gripper by GRIPPER_OPEN_BY
-    6  move straight RETREAT_DIST along the tool axis
-    7  move to the 'user' joint preset
-    8  move to the 'holster' joint preset (start of the return; tool in the gripper)
-    9  detect ArUco marker MARKER_ID; popup shows the marker center and the estimated
-       detach point (marker center + DETACH_OFFSET_CAM)
-   10  move the tool to the detach point raised DETACH_HOVER_Z in base_link z, keeping
-       the current orientation
-   11  move straight DETACH_APPROACH_DIST along the tool axis
+    6  straight-line move by NUDGE (base_link dx, dy, dz), keeping the orientation
+    7  descend RETREAT_DIST in base_link z (negative = up), keeping the orientation (IK move)
+    8  move to the 'user' joint preset
+    9  move to the 'holster' joint preset (start of the return; tool in the gripper)
+   10  detect ArUco marker MARKER_ID; popup shows the marker center and the estimated
+       detach point (marker center + DETACH_OFFSET_TOOL)
+   11  move the tool to the detach point, keeping the current orientation
    12  close the gripper by GRIPPER_OPEN_BY (undoes step 5)
-   13  move straight DETACH_RETREAT_DIST along the tool axis
 
     python scratch/holster_test.py --step 2              # holster pose + detect, nothing else
-    python scratch/holster_test.py --step 4              # ... through the first move_straight
-    python scratch/holster_test.py --step 7              # pickup only
-    python scratch/holster_test.py --start 8             # return only (tool already held)
-    python scratch/holster_test.py --start 8 --step 9    # return: holster, detect
+    python scratch/holster_test.py --step 4              # ... through the first descend
+    python scratch/holster_test.py --step 8              # pickup only
+    python scratch/holster_test.py --start 9             # return only (tool already held)
+    python scratch/holster_test.py --start 9 --step 10   # return: holster, detect
     python scratch/holster_test.py                       # full sequence
 
---start must be a step that doesn't depend on an earlier detection (1, 2, 7-9).
+--start must be a step that doesn't depend on an earlier detection (1, 2, 8-10).
 
 All tunable numbers are in the TUNING block below.
 """
@@ -43,6 +40,7 @@ import numpy as np
 import rclpy
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from scipy.spatial.transform import Rotation
 from std_msgs.msg import Empty
 
 from aruco import depth_center, detect, fmt, to_base
@@ -52,30 +50,26 @@ from gemini_agent.robot import Robot
 
 # ---------------------------------------------------------------- TUNING ----
 MARKER_ID = 1                  # DICT_4X4_50 id on the tool holder
-START_PRESET = 'holster'       # steps 1 and 8, preset name in config.yaml
-END_PRESET = 'user'            # step 7
+START_PRESET = 'holster'       # steps 1 and 9, preset name in config.yaml
+END_PRESET = 'user'            # step 8
 
-# attachment point = marker center + this offset, in meters, in the camera
-# (physical_realsense_link, optical convention) frame:
-#   +x = image right, +y = image down, +z = away from the camera (depth)
-ATTACH_OFFSET_CAM = (0.0, 0.065, 0.0)
-HOVER_Z = 0.03                 # step 3, m added to the attachment point's base_link z
+# attachment point = marker center + this offset, in meters, in the tool frame at the
+# holster preset: (tool x, tool y, tool z), +z = along the gripper
+ATTACH_OFFSET_TOOL = (0.005, -0.0625, -0.02)
 
-APPROACH_DIST = 0.08          # step 4, m along the tool axis (+ = forward)
-GRIPPER_OPEN_BY = 0.10         # step 5, subtracted from the current gripper position (0 open .. 1 closed)
+APPROACH_DIST = 0.06          # step 4, m descended in base_link z (+ = down), orientation kept (IK)
+GRIPPER_OPEN_BY = 0.3         # step 5, subtracted from the current gripper position (0 open .. 1 closed)
                                # step 12, added back
-RETREAT_DIST = -0.15           # step 6, m along the tool axis (- = backward)
+NUDGE = (0.0, 0.025, 0.01)      # step 6, m (dx, dy, dz) in base_link, one straight-line move
+RETREAT_DIST = -0.18           # step 7, m descended in base_link z (- = up), orientation kept (IK)
 
 # return sequence, same conventions as above
-DETACH_OFFSET_CAM = (0.0, 0.05, 0.0)   # step 9, detach point = marker center + this (camera frame)
-DETACH_HOVER_Z = 0.1          # step 10, m added to the detach point's base_link z
-DETACH_APPROACH_DIST = 0.12    # step 11, m along the tool axis (+ = forward)
-DETACH_RETREAT_DIST = -0.10    # step 13, m along the tool axis (- = backward)
+DETACH_OFFSET_TOOL = (0.005, -0.045, -0.007)   # step 10, detach point = marker center + this (tool frame)
 # ----------------------------------------------------------------------------
 
 PICS = '/home/mcrr-lab/kinova-gemini-2/scratch/pics'
-NUM_STEPS = 13
-START_OK = (1, 2, 7, 8, 9)   # steps that don't need an earlier detection
+NUM_STEPS = 12
+START_OK = (1, 2, 8, 9, 10)   # steps that don't need an earlier detection
 
 
 def check(res, label):
@@ -118,7 +112,12 @@ def show_detection(snap, corners, marker_cam, attach_cam, label, no_popup):
     return key not in (ord('q'), 27)
 
 
-async def detect_target(camera, offset_cam, label, no_popup):
+def tool_offset_base(pose, offset_tool):
+    """(x, y, z) offset in the current tool frame -> base_link vector."""
+    return Rotation.from_euler('xyz', pose[3:], degrees=True).as_matrix() @ np.array(offset_tool)
+
+
+async def detect_target(robot, camera, offset_tool, label, no_popup):
     """Detect the marker and return the target point (marker + offset) in base_link, or None."""
     snap = await camera.fresh_snapshot()
     corners, found = detect(snap.rgb, MARKER_ID)
@@ -129,24 +128,52 @@ async def detect_target(camera, offset_cam, label, no_popup):
     if marker_cam is None:
         print('  marker found but no valid depth on it')
         return None
-    target_cam = marker_cam + np.array(offset_cam)
+    offset_base = tool_offset_base(robot.current_pose(), offset_tool)
     marker_base = to_base(marker_cam, snap)
-    target_base = to_base(target_cam, snap)
+    target_base = marker_base + offset_base
+    # back into the camera frame, for the popup only
+    T = snap.T_base_proj
+    target_cam = T[:3, :3].T @ (target_base - T[:3, 3])
     print(f'  marker  cam {fmt(marker_cam)}  base {fmt(marker_base)}')
-    print(f'  {label:<7} cam {fmt(target_cam)}  base {fmt(target_base)}  (offset {fmt(offset_cam)})')
+    print(f'  {label:<7} cam {fmt(target_cam)}  base {fmt(target_base)}  (offset {fmt(offset_tool)})')
     if not show_detection(snap, corners, marker_cam, target_cam, label, no_popup):
         print('  aborted')
         return None
     return target_base
 
 
-async def hover_move(robot, point_base, hover_z, label):
-    """move_to_pose to point_base raised hover_z in base_link z, keeping the current orientation."""
+async def point_move(robot, target, label):
+    """move_to_pose to target (base_link), keeping the current orientation."""
     pose = robot.current_pose()
-    target = point_base + np.array([0.0, 0.0, hover_z])
-    print(f'  {label} point +{hover_z * 100:.1f} cm z: {fmt(target)}  theta {fmt(pose[3:])}')
+    print(f'  {label} point: {fmt(target)}  theta {fmt(pose[3:])}')
     print(f'  current tool {fmt(pose[:3])}  delta {fmt(target - pose[:3])}')
     if not check(await robot.move_to_pose(*target, *pose[3:]), 'move_to_pose'):
+        return False
+    print(f'  reached {fmt(robot.current_pose()[:3])}')
+    return True
+
+
+async def descend(robot, dist, ik=False):
+    """dist down in base_link z (negative = up), keeping the current orientation. Straight
+    line by default; ik=True goes through IK and a joint-space move (move_to_pose)."""
+    pose = robot.current_pose()
+    target = np.array(pose[:3]) - np.array([0.0, 0.0, dist])
+    print(f'  descend {dist * 100:+.1f} cm: {fmt(pose[:3])} -> {fmt(target)}')
+    if ik:
+        res, label = await robot.move_to_pose(*target, *pose[3:]), 'move_to_pose'
+    else:
+        res, label = await robot.move_linear(0.0, 0.0, -dist), 'move_linear'
+    if not check(res, label):
+        return False
+    print(f'  reached {fmt(robot.current_pose()[:3])}')
+    return True
+
+
+async def nudge(robot, offset):
+    """Straight-line move by offset (dx, dy, dz) in base_link, keeping the current orientation."""
+    pose = robot.current_pose()
+    print(f'  nudge {fmt(offset)}: {fmt(pose[:3])} -> {fmt(np.array(pose[:3]) + np.array(offset))}')
+    if not check(await robot.move_linear(*offset), 'move_linear'):
         return False
     print(f'  reached {fmt(robot.current_pose()[:3])}')
     return True
@@ -161,39 +188,42 @@ async def gripper_by(robot, delta):
 
 
 async def run(robot, camera, args):
-    found = {}   # base_link target points from steps 2 ('attach') and 9 ('detach')
+    found = {}   # base_link target points from steps 2 ('attach') and 10 ('detach')
 
     async def detect_into(key, offset, label):
-        found[key] = await detect_target(camera, offset, label, args.no_popup)
+        found[key] = await detect_target(robot, camera, offset, label, args.no_popup)
         return found[key] is not None
 
+    async def preset_and_close():
+        if not check(await robot.move_to_preset(START_PRESET), 'move_to_joints'):
+            return False
+        return check(await robot.command_gripper(1.0), 'command_gripper (fully closed)')
+
     steps = {
-        1: (f'move to preset {START_PRESET!r}',
-            lambda: robot.move_to_preset(START_PRESET), 'move_to_joints'),
+        1: (f'move to preset {START_PRESET!r}, close the gripper fully',
+            preset_and_close, None),
         2: (f'detect marker {MARKER_ID}',
-            lambda: detect_into('attach', ATTACH_OFFSET_CAM, 'attach'), None),
+            lambda: detect_into('attach', ATTACH_OFFSET_TOOL, 'attach'), None),
         3: ('move to attachment point',
-            lambda: hover_move(robot, found['attach'], HOVER_Z, 'attach'), None),
-        4: (f'move straight {APPROACH_DIST:+.3f} m',
-            lambda: robot.move_straight(APPROACH_DIST), 'move_straight'),
+            lambda: point_move(robot, found['attach'], 'attach'), None),
+        4: (f'descend {APPROACH_DIST:.3f} m in base z (IK)',
+            lambda: descend(robot, APPROACH_DIST, ik=True), None),
         5: (f'open gripper by {GRIPPER_OPEN_BY:.2f}',
             lambda: gripper_by(robot, -GRIPPER_OPEN_BY), None),
-        6: (f'move straight {RETREAT_DIST:+.3f} m',
-            lambda: robot.move_straight(RETREAT_DIST), 'move_straight'),
-        7: (f'move to preset {END_PRESET!r}',
+        6: (f'nudge {fmt(NUDGE)} m in base',
+            lambda: nudge(robot, NUDGE), None),
+        7: (f'descend {RETREAT_DIST:+.3f} m in base z (IK)',
+            lambda: descend(robot, RETREAT_DIST, ik=True), None),
+        8: (f'move to preset {END_PRESET!r}',
             lambda: robot.move_to_preset(END_PRESET), 'move_to_joints'),
-        8: (f'move to preset {START_PRESET!r}',
+        9: (f'move to preset {START_PRESET!r}',
             lambda: robot.move_to_preset(START_PRESET), 'move_to_joints'),
-        9: (f'detect marker {MARKER_ID}',
-             lambda: detect_into('detach', DETACH_OFFSET_CAM, 'detach'), None),
-        10: ('move to detach point',
-             lambda: hover_move(robot, found['detach'], DETACH_HOVER_Z, 'detach'), None),
-        11: (f'move straight {DETACH_APPROACH_DIST:+.3f} m',
-             lambda: robot.move_straight(DETACH_APPROACH_DIST), 'move_straight'),
+        10: (f'detect marker {MARKER_ID}',
+             lambda: detect_into('detach', DETACH_OFFSET_TOOL, 'detach'), None),
+        11: ('move to detach point',
+             lambda: point_move(robot, found['detach'], 'detach'), None),
         12: (f'close gripper by {GRIPPER_OPEN_BY:.2f}',
              lambda: gripper_by(robot, GRIPPER_OPEN_BY), None),
-        13: (f'move straight {DETACH_RETREAT_DIST:+.3f} m',
-             lambda: robot.move_straight(DETACH_RETREAT_DIST), 'move_straight'),
     }
 
     for n in range(args.start, args.step + 1):

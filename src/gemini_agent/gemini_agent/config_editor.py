@@ -130,13 +130,13 @@ def _append_key(block, key, value):
 
 def validate_marker_id(marker_id) -> int:
     if isinstance(marker_id, bool) or not isinstance(marker_id, int) or not marker_id > 0:
-        raise ConfigError(f'marker_id must be a whole number > 0')
+        raise ConfigError('marker_id must be a whole number > 0')
     return marker_id
 
 def validate_name(tool) -> str:
     name_match = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,31}$') #must start with letter, can contain digits or underscores, up to 32 chars long
     if not isinstance(tool, str) or not name_match.match(tool):
-        raise ConfigError(f'name must start with a letter and must contain only letters, numbers, or underscores')
+        raise ConfigError('name must start with a letter and must contain only letters, numbers, or underscores')
     return tool
 
 def validate_angles(angles) -> list:

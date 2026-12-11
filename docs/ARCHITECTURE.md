@@ -39,15 +39,14 @@ Primitives are ROS2 actions in `kortex_controller`, a C++ node that holds the Ko
 | `MoveToPose` | action | Move the end effector to a 6-DoF pose (IK, then a joint-space move) |
 | `MoveToJoints` | action | Move to a 7-joint configuration |
 | `MoveStraight` | action | Move a distance along the gripper's own Z axis (+ forward, − back) |
+| `MoveLinear` | action | Straight-line move by a base-frame offset (dx, dy, dz), keeping the current orientation |
 | `CommandGripper` | action | Set the gripper opening, 0 = open to 1 = closed |
-| `ServoToTarget` | action | Uses Twist commands to drive the TCP towards a target location` |
+| `ServoToTarget` | action | Uses Twist commands to drive the TCP towards a target location |
 | `SetToolLength` | service | Move the TCP a distance along tool +Z past the bare gripper, to the tip of an attached tool |
 | `/stop` | topic | Halt the arm immediately and abort any running primitive |
 | `/robot_state` | topic | Current pose, joint angles, gripper position, tool length |
 
 **Tool TCP.** The TCP is the Kortex tool frame, so every primitive and the reported pose follow it with no per-primitive code. The controller writes the bare-gripper TCP (`bare_tool_z`, 0.22 m) to the arm at startup. `attach` then extends it by the tool's hand-measured `length` in `config.yaml`'s `tools:` block (which also gives each tool's holster marker id), and `detach` resets it to the bare gripper before seating the tool.
-
-`ComputeIK` (service) is declared but not used by any skill yet.
 
 Primitives don't know about objects, tasks, or the model. They can be tested on their own with `ros2 action send_goal`, and any skill can use them.
 
@@ -74,8 +73,9 @@ async def pick(ctx: SkillContext, x, y, z, width_mm, depth_mm) -> dict:
 |---|---|---|
 | `look(objects)` | camera snapshot → Gemini detector → SAM2 → depth + TF | Finds named objects and returns their base-frame centroids, grasp width, and estimated depth, plus an annotated image |
 | `pick(x, y, z, width_mm, depth_mm)` | `CommandGripper` → `MoveToPose` → `MoveStraight` → `CommandGripper` | Opens just wider than the object, moves to it, advances to its middle, and closes onto it |
-| `attach(name)` / `detach(name)` | `MoveToJoints` → (`CommandGripper`) → ArUco detection → `MoveToPose` → `MoveStraight` → `CommandGripper` → `MoveStraight` | Takes a physical tool from its holster slot, or returns it |
-| `itch(location)` | `attach` → `MoveToJoints` → MediaPipe face landmarks + depth + TF → `ServoToTarget` → `MoveStraight` | Brings the itch tool's tip to a named spot on the user's face (regions in `perception/face.py`), re-measuring the face while it servos, holds still so the user can scratch, then backs off |
+| `attach(name)` / `detach(name)` | `MoveToJoints` → `CommandGripper` → ArUco detection → `MoveToPose` → `CommandGripper` → `MoveLinear` / `MoveToJoints` | Takes a physical tool from its holster slot and lifts it out, or seats and releases it and returns home |
+| `attach_drink()` / `detach_drink()` | `MoveToJoints` → ArUco detection → `CommandGripper` → `MoveToPose` → `MoveStraight` → `CommandGripper` → `MoveToPose` → `MoveToJoints` | Picks up the cup mount and holds it in front of the user, or puts it back where it came from and returns home |
+| `itch(location)` | `attach` → `MoveToJoints` → MediaPipe face landmarks + depth + TF → `ServoToTarget` | Brings the itch tool's tip to a named spot on the user's face (regions in `perception/face.py`), re-measuring the face while it servos, and stays there until the operator moves it (see the Itches rules in `prompts/system.md`) |
 | `move_to(x, y, z)` | `MoveToPose` | Moves to a base-frame point, keeping the current orientation |
 | `move_relative(dx, dy, dz)` | `MoveToPose` | Same, relative to the current position |
 | `move_straight(distance)` | `MoveStraight` | Moves along the gripper axis |
