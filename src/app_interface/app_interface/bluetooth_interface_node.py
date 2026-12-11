@@ -26,9 +26,12 @@ BTPROTO_RFCOMM = 3
 
 CONFIG_PREFIX = "CONFIG "
 # the app's Settings page sends the network the kit should join each time it connects. 
-# Joined with NetworkManager (nmcli)
+# Joined with NetworkManager by a root helper (deploy/thor/kit-wifi-join), which install.sh
+# lets this service's user run with `sudo -n`: only root may switch away from a private
+# (one-user) WiFi profile when nobody is logged in.
 WIFI_PREFIX = "WIFI "
-NMCLI_TIMEOUT_S = 45
+WIFI_HELPER = '/usr/local/lib/robot-kit/kit-wifi-join'
+WIFI_JOIN_TIMEOUT_S = 75        # the helper's own nmcli wait is 40 s, plus profile cleanup and rescan
 
 _libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
@@ -274,14 +277,17 @@ class BluetoothInterfaceNode(Node):
             self.get_logger().info(f'Already on WiFi {ssid!r}')
             return
 
+        if not os.path.exists(WIFI_HELPER):
+            self.get_logger().error(f'{WIFI_HELPER} not installed; run deploy/thor/install.sh')
+            self.send_status_line("Kit WiFi: can't change networks yet; rerun the kit's install script.")
+            return
+
         self.get_logger().info(f'Joining WiFi {ssid!r}')
         self.send_status_line(f'Kit WiFi: connecting to {ssid}.')
-        cmd = ['nmcli', '--wait', str(NMCLI_TIMEOUT_S - 5), 'device', 'wifi', 'connect', ssid]
-        if password:
-            cmd += ['password', password]
         try:
-            subprocess.run(['nmcli', 'device', 'wifi', 'rescan'], capture_output=True, timeout=15)
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=NMCLI_TIMEOUT_S)
+            # Password on stdin, never on the command line of a process we start
+            result = subprocess.run(['sudo', '-n', WIFI_HELPER, ssid], input=password + '\n',
+                                    capture_output=True, text=True, timeout=WIFI_JOIN_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             self.get_logger().warn(f'Joining WiFi {ssid!r} timed out')
             self.send_status_line(f"Kit WiFi: couldn't connect to {ssid} (timed out).")
@@ -295,18 +301,34 @@ class BluetoothInterfaceNode(Node):
             if password:
                 reason = reason.replace(password, '***')
             self.get_logger().warn(f'Joining WiFi {ssid!r} failed: {reason}')
-            self.send_status_line(f"Kit WiFi: couldn't connect to {ssid}. {self.wifi_failure_hint(reason)}")
+            hint = self.wifi_failure_hint(reason)
+            detail = self.short_wifi_error(reason)
+            self.send_status_line(f"Kit WiFi: couldn't connect to {ssid}. {hint}"
+                                  + (f' ({detail})' if detail else ''))
 
     @staticmethod
     def wifi_failure_hint(reason):
         r = reason.lower()
-        if 'not authorized' in r or 'insufficient privileges' in r:
+        if 'a password is required' in r or 'not allowed to execute' in r \
+                or 'not authorized' in r or 'insufficient privileges' in r:
             return 'The kit is not allowed to change WiFi; rerun its install script.'
         if 'secrets were required' in r or 'password' in r:
             return 'Check the password.'
         if 'no network with ssid' in r:
-            return 'The kit cannot see that network.'
+            return 'The kit cannot see that network. If it is a phone hotspot, open its hotspot screen.'
         return 'Check the network and password.'
+
+    @staticmethod
+    def short_wifi_error(reason, limit=120):
+        """nmcli's last error line without its 'Error:' prefix, shortened, for the app."""
+        lines = [l.strip() for l in reason.splitlines() if l.strip()]
+        if not lines:
+            return ''
+        last = lines[-1]
+        for prefix in ('Error: ', 'sudo: '):
+            if last.startswith(prefix):
+                last = last[len(prefix):]
+        return last if len(last) <= limit else last[:limit - 1] + '\u2026'
 
     @staticmethod
     def current_wifi_ssid():

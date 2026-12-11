@@ -1,0 +1,79 @@
+#!/usr/bin/python3 -I
+"""Join a WiFi network as root, for the kit's Bluetooth node (the phone app sends the network).
+
+    sudo -n /usr/local/lib/robot-kit/kit-wifi-join "<ssid>"      (password on stdin, one line)
+
+Installed root-owned by deploy/thor/install.sh, which also adds a sudoers rule letting the
+kit's user run exactly this script without a password. It runs as root because
+NetworkManager refuses to switch away from a "private" (one-user) WiFi profile unless the
+request comes from that user's login session, or from root; the kit has no login session.
+
+What it does:
+  1. Deletes saved WiFi profiles for the same network name, so a stale profile (old
+     password or security settings) can't make the join fail.
+  2. Rescans, then `nmcli device wifi connect`. The new profile is shared (all users) with
+     the password stored in it, so the kit rejoins it at boot with nobody logged in.
+
+Exit status is nmcli's; its error message goes to stderr. Never prints the password.
+"""
+
+import os
+import subprocess
+import sys
+
+NMCLI = '/usr/bin/nmcli'
+TIMEOUT_S = 40          # nmcli --wait; the node's own timeout is longer
+
+
+def nmcli(*args, timeout=15):
+    return subprocess.run([NMCLI, '--escape', 'no', *args],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def delete_profiles_for(ssid):
+    """Delete every saved WiFi profile whose network name is ssid."""
+    listing = nmcli('-g', 'UUID,TYPE', 'connection', 'show').stdout
+    for row in listing.splitlines():
+        uuid, _, kind = row.partition(':')
+        if kind != '802-11-wireless':
+            continue
+        saved = nmcli('-g', '802-11-wireless.ssid', 'connection', 'show', uuid).stdout.strip()
+        if saved == ssid:
+            nmcli('connection', 'delete', uuid)
+
+
+def main():
+    if os.geteuid() != 0:
+        print('kit-wifi-join: run as root (via sudo)', file=sys.stderr)
+        return 2
+    if len(sys.argv) != 2 or not sys.argv[1] or len(sys.argv[1].encode()) > 32:
+        print('kit-wifi-join: usage: kit-wifi-join <ssid, 1-32 bytes>  (password on stdin)',
+              file=sys.stderr)
+        return 2
+    ssid = sys.argv[1]
+    password = sys.stdin.readline().rstrip('\r\n')
+    if len(password) > 64:
+        print('kit-wifi-join: password too long', file=sys.stderr)
+        return 2
+
+    delete_profiles_for(ssid)
+    # A network that just came into range isn't known to NetworkManager until a scan
+    nmcli('device', 'wifi', 'rescan')
+
+    cmd = ['--wait', str(TIMEOUT_S), 'device', 'wifi', 'connect', ssid]
+    if password:
+        cmd += ['password', password]
+    try:
+        result = nmcli(*cmd, timeout=TIMEOUT_S + 5)
+    except subprocess.TimeoutExpired:
+        print('Error: timed out joining the network', file=sys.stderr)
+        return 1
+    out = (result.stderr or result.stdout).strip()
+    if password:
+        out = out.replace(password, '***')
+    print(out, file=sys.stderr if result.returncode else sys.stdout)
+    return result.returncode
+
+
+if __name__ == '__main__':
+    sys.exit(main())

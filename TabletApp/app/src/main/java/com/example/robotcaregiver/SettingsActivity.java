@@ -14,6 +14,8 @@ import android.net.wifi.ScanResult;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.method.HideReturnsTransformationMethod;
 import android.text.method.PasswordTransformationMethod;
 import android.view.View;
@@ -68,6 +70,10 @@ public class SettingsActivity extends AppCompatActivity {
     @Nullable private AlertDialog kitPicker;
     @Nullable private BluetoothDevice pairingKit;
     private boolean receiverRegistered;
+    private boolean discoveryStarted;
+    private static final long DISCOVERY_START_TIMEOUT_MS = 5000;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable discoveryStartTimeout = this::onDiscoveryNeverStarted;
 
     private static final int REQ_WIFI_PERMISSIONS = 2004;
     private static final int REQ_BT_CONNECT = 2001;
@@ -128,6 +134,7 @@ public class SettingsActivity extends AppCompatActivity {
         if (adapter != null && hasPermission(Manifest.permission.BLUETOOTH_SCAN)) {
             adapter.cancelDiscovery();
         }
+        handler.removeCallbacks(discoveryStartTimeout);
         if (receiverRegistered) {
             unregisterReceiver(pairReceiver);
             receiverRegistered = false;
@@ -163,6 +170,7 @@ public class SettingsActivity extends AppCompatActivity {
         if (!receiverRegistered) {
             IntentFilter filter = new IntentFilter();
             filter.addAction(BluetoothDevice.ACTION_FOUND);
+            filter.addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED);
             filter.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
             filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
             registerReceiver(pairReceiver, filter);
@@ -178,11 +186,30 @@ public class SettingsActivity extends AppCompatActivity {
                 .setOnCancelListener(d -> adapter.cancelDiscovery())
                 .show();
 
-        adapter.cancelDiscovery();
+        // Only stop a search that is running: stopping when none is can still send "finished"
+        discoveryStarted = false;
+        if (adapter.isDiscovering()) adapter.cancelDiscovery();
         if (!adapter.startDiscovery()) {
             kitPicker.dismiss();
             toast("Couldn't start looking for kits");
+            return;
         }
+        handler.removeCallbacks(discoveryStartTimeout);
+        handler.postDelayed(discoveryStartTimeout, DISCOVERY_START_TIMEOUT_MS);
+    }
+
+    // Android accepted the search but never reported it running
+    private void onDiscoveryNeverStarted() {
+        if (discoveryStarted || kitPicker == null || !kitPicker.isShowing()) return;
+        kitPicker.dismiss();
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter != null && hasPermission(Manifest.permission.BLUETOOTH_SCAN)) adapter.cancelDiscovery();
+        new AlertDialog.Builder(this)
+                .setTitle("Couldn't look for kits")
+                .setMessage("Bluetooth didn't start searching. Turn Bluetooth off and on, then try again.")
+                .setPositiveButton("Try again", (d, w) -> startPairing())
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void pairWith(BluetoothDevice kit) {
@@ -238,7 +265,16 @@ public class SettingsActivity extends AppCompatActivity {
                 if (foundKitLabels != null) foundKitLabels.add(name);
                 if (kitPicker != null && kitPicker.isShowing()) kitPicker.setTitle("Tap your kit to pair");
 
+            } else if (BluetoothAdapter.ACTION_DISCOVERY_STARTED.equals(action)) {
+                if (kitPicker != null && kitPicker.isShowing()) {
+                    discoveryStarted = true;
+                    handler.removeCallbacks(discoveryStartTimeout);
+                }
+
             } else if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(action)) {
+                // A "finished" from before our search started (a cancel) isn't the end of ours
+                if (!discoveryStarted) return;
+                discoveryStarted = false;
                 if (kitPicker != null && kitPicker.isShowing() && foundKits.isEmpty()) {
                     kitPicker.dismiss();
                     new AlertDialog.Builder(SettingsActivity.this)

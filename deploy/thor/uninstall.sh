@@ -12,7 +12,8 @@ BACKUP=/etc/bluetooth/main.conf.robot-kit.bak
 
 systemctl disable --now robot-bluetooth-interface 2>/dev/null || true
 rm -f /etc/systemd/system/robot-bluetooth-interface.service /etc/default/robot-kit
-rm -f /etc/polkit-1/rules.d/50-robot-kit-wifi.rules
+rm -f /etc/sudoers.d/robot-kit-wifi
+rm -f /etc/polkit-1/rules.d/50-robot-kit-wifi.rules   # from older installs
 systemctl disable --now robot-pairing-agent 2>/dev/null || true
 rm -f /etc/systemd/system/robot-pairing-agent.service
 rm -rf /usr/local/lib/robot-kit
