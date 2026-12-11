@@ -11,6 +11,10 @@ the agent is ready.
 A stack started by this launcher is stopped with SIGINT (aka Ctrl-C) when the interface
 node shuts down or the app asks. A stack that was already running is left alone.
 
+If a launched stack isn't ready after `stack_ready_timeout_s` (60 s) the app is told it's
+taking longer than usual; if it still isn't ready `stack_give_up_s` (30 s) later, the
+half-started stack is stopped and the app is told to try again.
+
 Progress goes back to the app through the `notify(text)` callback.
 """
 
@@ -44,7 +48,8 @@ class StackLauncher:
         self._username = node.declare_parameter('username', 'admin').value
         self._password = node.declare_parameter('password', 'admin').value
         self._rviz = node.declare_parameter('rviz', False).value
-        self._ready_timeout = node.declare_parameter('stack_ready_timeout_s', 180.0).value
+        self._ready_timeout = node.declare_parameter('stack_ready_timeout_s', 60.0).value
+        self._give_up_after = node.declare_parameter('stack_give_up_s', 30.0).value
 
         self._created = time.monotonic()
         self._lock = threading.Lock()
@@ -228,16 +233,39 @@ class StackLauncher:
                 time.sleep(POLL_S)   # let the publisher match the new subscription
                 self._flush_held()
 
-            if (not self._ready and not warned
-                    and time.monotonic() - started > self._ready_timeout):
-                warned = True
-                self._log.warn(f'Robot stack not ready after {self._ready_timeout:.0f}s')
-                self._notify('The robot is taking longer than usual to start')
+            if not self._ready:
+                waited = time.monotonic() - started
+                if not warned and waited > self._ready_timeout:
+                    warned = True
+                    self._log.warn(f'Robot stack not ready after {self._ready_timeout:.0f}s')
+                    self._notify('The robot is taking longer than usual to start')
+                if waited > self._ready_timeout + self._give_up_after:
+                    self._give_up(proc, waited)
+                    return
 
             time.sleep(POLL_S)
 
+    def _give_up(self, proc, waited):
+        """Stop a stack that never became ready and tell the app to try again."""
+        with self._lock:
+            if self._closing or self._user_stopped is proc:
+                return  
+            self._user_stopped = proc   
+            self._held = None
+            self._stop_done.clear()
+        self._log.error(f'Robot stack not ready after {waited:.0f}s, stopping it')
+        try:
+            self._terminate(proc)
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                self._ready = False
+            self._stop_done.set()
+        self._notify('The robot failed to start. Please try again.')
+
     def _wait_external_agent(self):
-        deadline = time.monotonic() + self._ready_timeout
+        deadline = time.monotonic() + self._ready_timeout + self._give_up_after
         while time.monotonic() < deadline:
             if self._closing:
                 return

@@ -13,6 +13,8 @@
         android:textStyle="bold"
         android:layout_marginBottom="16dp" />
 
+    <!-- Transport choice hidden for now: Bluetooth only. The radio group and the WiFi (TCP)
+         section stay in the layout (gone) because SettingsActivity still looks them up.
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -20,11 +22,13 @@
         android:textSize="24sp"
         android:textStyle="bold"
         android:layout_marginBottom="16dp" />
+    -->
 
     <RadioGroup
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:id="@+id/transportGroup"
+        android:visibility="gone"
         android:orientation="horizontal"
         android:layout_marginBottom="16dp">
 
@@ -59,6 +63,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
+        android:visibility="gone"
         android:id="@+id/tcpSection">
 
         <TextView
@@ -90,14 +95,15 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:layout_marginTop="24dp"
+        android:layout_marginTop="30dp"
         android:id="@+id/bluetoothSection">
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Robot kit (paired bluetooth device)"
-            android:textSize="16sp" />
+            android:text="Robot kit"
+            android:textSize="16sp"
+            android:textStyle="bold"/>
 
         <Spinner
             android:layout_width="match_parent"
@@ -112,14 +118,77 @@
             android:text=""
             android:textSize="16sp" />
 
-        <EditText
-            android:id="@+id/rfcomm_ch"
+        <Button
+            android:id="@+id/pairButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="rfcomm channel"
-            android:inputType="number"
-            android:textSize="16sp"></EditText>
+            android:layout_marginTop="8dp"
+            android:minHeight="48dp"
+            android:text="Pair to kit"
+            android:textSize="16sp" />
 
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:layout_marginTop="30dp"
+        android:layout_marginBottom="30dp"
+        android:id="@+id/wifiSection">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Kit WiFi"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <Spinner
+                android:id="@+id/wifiSpinner"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp" />
+
+            <Button
+                android:id="@+id/wifiRefreshButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="Refresh"
+                android:textSize="16sp" />
+        </LinearLayout>
+
+        <EditText
+            android:id="@+id/wifiPasswordField"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="WiFi password"
+            android:inputType="textPassword"
+            android:minHeight="48dp"
+            android:textSize="16sp" />
+
+        <CheckBox
+            android:id="@+id/wifiShowPassword"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="Show password"
+            android:textSize="16sp" />
+
+        <TextView
+            android:id="@+id/wifiHint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text=""
+            android:textSize="16sp" />
 
     </LinearLayout>
 

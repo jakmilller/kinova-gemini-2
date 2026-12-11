@@ -21,18 +21,31 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
     public static final int VIEW_TYPE_HOLSTER = 1;
     public static final int VIEW_TYPE_OTHER = 2;
     public static final int VIEW_TYPE_PRESET = 3;
+    public static final int VIEW_TYPE_STATION = 4;
 
     public interface PresetActions {
         void onMoveArm(PresetItem item);
         void onCapture(PresetItem item);
         void onDelete(PresetItem item);
+        void onCancel(PresetItem item);
         // preset that can't be deleted since kit code refers to it by name
         boolean isProtected(PresetItem item);
+    }
+
+    public interface StationActions {
+        void onEditStation(StationItem item);
+        void onSelectStation(StationItem item);
+        void onDeleteStation(StationItem item);
     }
 
     private int currentViewType = VIEW_TYPE_HOLSTER;
     private final List<HolsterItem> holsterList = new ArrayList<>();
     private final List<PresetItem> presetList = new ArrayList<>();
+    private final List<StationItem> stationList = new ArrayList<>();
+
+    @Nullable private StationActions stationActions;
+    @Nullable private StationItem selectedStation;
+    private boolean stationsBusy;
 
     @Nullable private PresetActions presetActions;
     @Nullable private PresetItem freeMoveItem;
@@ -41,6 +54,8 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
     public void setPresetActions(@Nullable PresetActions actions) {
         this.presetActions = actions;
     }
+
+    public void setStationActions(@Nullable StationActions actions) { this.stationActions = actions; }
 
     // Set the view format depending on config block selection from dropdown
     public void setListFormat(int viewType) {
@@ -87,6 +102,55 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         return Collections.unmodifiableList(presetList);
     }
 
+    // Empty the holster and preset lists before loading another station into the editor
+    public void clearHolsterAndPresets() {
+        holsterList.clear();
+        presetList.clear();
+        if (currentViewType == VIEW_TYPE_HOLSTER || currentViewType == VIEW_TYPE_PRESET) {
+            notifyDataSetChanged();
+        }
+    }
+
+    public void setStations(List<StationItem> stations, @Nullable StationItem selected) {
+        stationList.clear();
+        stationList.addAll(stations);
+        selectedStation = selected;
+        if (currentViewType == VIEW_TYPE_STATION) notifyDataSetChanged();
+    }
+
+    public void addStationItem(StationItem item) {
+        stationList.add(item);
+        if (currentViewType == VIEW_TYPE_STATION) notifyItemInserted(stationList.size() - 1);
+    }
+
+    public void removeStationItem(StationItem item) {
+        int pos = stationList.indexOf(item);
+        if (pos < 0) return;
+        stationList.remove(pos);
+        if (currentViewType == VIEW_TYPE_STATION) notifyItemRemoved(pos);
+    }
+
+    public List<StationItem> getStationItems() {
+        return Collections.unmodifiableList(stationList);
+    }
+
+    @Nullable
+    public StationItem getSelectedStation() {
+        return selectedStation;
+    }
+
+    public void setSelectedStation(@Nullable StationItem selected) {
+        selectedStation = selected;
+        if (currentViewType == VIEW_TYPE_STATION) notifyDataSetChanged();
+    }
+
+    // busy - waiting for the kit to apply a station, all station buttons are disabled
+    public void setStationsBusy(boolean busy) {
+        if (stationsBusy == busy) return;
+        stationsBusy = busy;
+        if (currentViewType == VIEW_TYPE_STATION) notifyDataSetChanged();
+    }
+
     public void removePresetItem(PresetItem item) {
         int pos = presetList.indexOf(item);
         if (pos < 0) return;
@@ -129,7 +193,10 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
     @Override
     public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
         LayoutInflater inflater = LayoutInflater.from(parent.getContext());
-        if (viewType == VIEW_TYPE_PRESET) {
+        if (viewType == VIEW_TYPE_STATION) {
+            View view = inflater.inflate(R.layout.station, parent, false);
+            return new StationViewHolder(view);
+        } else if (viewType == VIEW_TYPE_PRESET) {
             View view = inflater.inflate(R.layout.preset, parent, false);
             return new PresetViewHolder(view);
         } else if (viewType == VIEW_TYPE_HOLSTER) {
@@ -144,7 +211,9 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
 
     @Override
     public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
-        if (holder instanceof PresetViewHolder) {
+        if (holder instanceof StationViewHolder) {
+            bindStation((StationViewHolder) holder, stationList.get(position));
+        } else if (holder instanceof PresetViewHolder) {
             bindPreset((PresetViewHolder) holder, presetList.get(position));
         } else if (holder instanceof HolsterViewHolder) {
             HolsterViewHolder holsterHolder = (HolsterViewHolder) holder;
@@ -171,6 +240,38 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         }
     }
 
+    private void bindStation(StationViewHolder h, StationItem item) {
+        boolean isSelected = item == selectedStation;
+
+        h.removeTextWatcher();
+        h.name.setText(item.getName());
+        h.setTextWatcher(new SimpleWatcher(item::setName));
+
+        // Highlight the selected station
+        if (isSelected) {
+            h.row.setBackgroundResource(R.drawable.station_selected);
+        } else {
+            h.row.setBackground(null);
+        }
+        h.select.setText(isSelected ? "Selected" : "Select");
+        h.select.setEnabled(!stationsBusy && !isSelected);
+        h.edit.setEnabled(!stationsBusy);
+        h.name.setEnabled(!stationsBusy);
+
+        h.delete.setVisibility(isSelected ? View.INVISIBLE : View.VISIBLE);
+        h.delete.setEnabled(!stationsBusy && !isSelected);
+
+        h.edit.setOnClickListener(v -> {
+            if (stationActions != null) stationActions.onEditStation(item);
+        });
+        h.select.setOnClickListener(v -> {
+            if (stationActions != null) stationActions.onSelectStation(item);
+        });
+        h.delete.setOnClickListener(v -> {
+            if (stationActions != null) stationActions.onDeleteStation(item);
+        });
+    }
+
     private void bindPreset(PresetViewHolder h, PresetItem item) {
         boolean isProtected = presetActions != null && presetActions.isProtected(item);
         boolean locked = presetsBusy || freeMoveItem != null;   // free-move or waiting -> lock rows
@@ -188,12 +289,16 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         h.moveArm.setText(isFreeRow ? "Arm is free" : "Move arm");
         // Capture stays available on the free row, use to record the angles then lock the arm again
         h.capture.setEnabled(!presetsBusy && (freeMoveItem == null || isFreeRow));
+        h.cancel.setEnabled(!presetsBusy && isFreeRow);
 
         h.moveArm.setOnClickListener(v -> {
             if (presetActions != null) presetActions.onMoveArm(item);
         });
         h.capture.setOnClickListener(v -> {
             if (presetActions != null) presetActions.onCapture(item);
+        });
+        h.cancel.setOnClickListener(v -> {
+            if (presetActions != null) presetActions.onCancel(item);
         });
         h.delete.setOnClickListener(v -> {
             if (presetActions != null) presetActions.onDelete(item);
@@ -204,6 +309,7 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
     public int getItemCount() {
         if (currentViewType == VIEW_TYPE_HOLSTER) return holsterList.size();
         if (currentViewType == VIEW_TYPE_PRESET) return presetList.size();
+        if (currentViewType == VIEW_TYPE_STATION) return stationList.size();
         return 0;
     }
 
@@ -268,12 +374,42 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         }
     }
 
+    // ViewHolder for a station row
+    public static class StationViewHolder extends RecyclerView.ViewHolder {
+        final View row;
+        final EditText name;
+        final Button edit;
+        final Button select;
+        final ImageButton delete;
+        private TextWatcher nameWatcher;
+
+        public StationViewHolder(@NonNull View itemView) {
+            super(itemView);
+            row = itemView.findViewById(R.id.stationRow);
+            name = itemView.findViewById(R.id.stationName);
+            edit = itemView.findViewById(R.id.stationEdit);
+            select = itemView.findViewById(R.id.stationSelect);
+            delete = itemView.findViewById(R.id.stationDelete);
+        }
+
+        void setTextWatcher(TextWatcher watcher) {
+            nameWatcher = watcher;
+            name.addTextChangedListener(watcher);
+        }
+
+        void removeTextWatcher() {
+            if (nameWatcher != null) name.removeTextChangedListener(nameWatcher);
+            nameWatcher = null;
+        }
+    }
+
     // ViewHolder for a 'Presets' row
     public static class PresetViewHolder extends RecyclerView.ViewHolder {
         final EditText name;
         final TextView angles;
         final Button moveArm;
         final Button capture;
+        final Button cancel;
         final ImageButton delete;
         private TextWatcher nameWatcher;
 
@@ -283,6 +419,7 @@ public class DynamicListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
             angles = itemView.findViewById(R.id.presetAngles);
             moveArm = itemView.findViewById(R.id.presetMoveArm);
             capture = itemView.findViewById(R.id.presetCapture);
+            cancel = itemView.findViewById(R.id.presetCancel);
             delete = itemView.findViewById(R.id.presetDelete);
         }
 

@@ -39,7 +39,7 @@ public class BluetoothKitLink implements KitLink {
     private static final UUID SPP_UUID =
             UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
-    private static final int RFCOMM_CHANNEL = 1;
+    private static final int RFCOMM_CHANNEL = 1;   // the kit's bluetooth_interface node listens here
 
     // One sender thread for this link: messages go out one at a time, in the order they were
     // sent. A thread per message let them race (e.g. a holster "clear" landing after its "set").
@@ -47,14 +47,13 @@ public class BluetoothKitLink implements KitLink {
             Executors.newSingleThreadExecutor(r -> new Thread(r, "kit-bt-send"));
 
     private final String deviceMac;
-    private final int channel;
     private Listener listener;
     private BluetoothSocket socket;
     private OutputStream out;
     private final Context context;
     private volatile boolean running;
 
-    public BluetoothKitLink(@NonNull String deviceMac, int channel, Context context) { this.deviceMac = deviceMac; this.context = context; this.channel = channel; }
+    public BluetoothKitLink(@NonNull String deviceMac, Context context) { this.deviceMac = deviceMac; this.context = context; }
 
     @Override public void setListener(Listener listener) { this.listener = listener; }
 
@@ -115,18 +114,18 @@ public class BluetoothKitLink implements KitLink {
                     BluetoothDevice device = adapter.getRemoteDevice(deviceMac);
                     socket = (BluetoothSocket)device.getClass()
                             .getMethod("createRfcommSocket", new Class[] {int.class})
-                            .invoke(device, channel);
+                            .invoke(device, RFCOMM_CHANNEL);
                     socket.connect();
                     out = socket.getOutputStream();
                     running = true;
-                    notifyConn(true, "Connected to kit " + deviceMac + " on ch " + channel);
+                    notifyConn(true, "Connected to kit " + deviceMac + " on ch " + RFCOMM_CHANNEL);
                     readLoop(socket);
                 }
                 catch (Exception e2){
                     Log.e(TAG, "connect failed", e);
                     notifyConn(false, "Connect failed: " + e.getMessage());
                     Log.e(TAG, "connect failed", e2);
-                    notifyConn(false, "Connect failed: " + e2.getMessage() + ", on ch " + channel);
+                    notifyConn(false, "Connect failed: " + e2.getMessage() + ", on ch " + RFCOMM_CHANNEL);
                 }
             }
         }, "kit-bt-connect").start();

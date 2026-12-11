@@ -16,6 +16,9 @@ import android.os.Bundle;
 import android.os.CountDownTimer;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.text.method.ScrollingMovementMethod;
 import android.util.Base64;
@@ -77,12 +80,14 @@ public class MainActivity extends AppCompatActivity
     private static final String MODEL_ASSET_DIR = "model-en-us";
     private static final float SAMPLE_RATE = 16000.0f;
 
+    // Vosk listens for these
     private static final String[] WAKE_VARIANTS = {
             "hey robot", "hey robert", "hey rob it", "a robot", "hey robo"
     };
 
-    private static final String STOP_WORD = "I'm finished";
-    private static final Set<String> DONE_PHRASES = new HashSet<>(Arrays.asList("im done", "i am done"));
+    // Saying one of these ends a command right away (if using system in a noisy room?)
+    private static final String[] STOP_PHRASES = { normalize("I'm finished"), normalize("I am finished") };
+    private static final Set<String> DONE_PHRASES = new HashSet<>(Arrays.asList("shutdown", "shut down"));
     private static final float MIN_WORD_CONF = 0.8f;
     private static final Set<String> FILLER = new HashSet<>(Arrays.asList("the", "a", "uh", "um", "huh", "hm", "oh", "ah", "mm"));
     private static StringBuilder commandBuffer = new StringBuilder();
@@ -90,18 +95,35 @@ public class MainActivity extends AppCompatActivity
 
     private static final long COMMAND_TIMEOUT_MS = 8000;
     private static final long SILENCE_TIMEOUT_MS = 2000;
+    // if Google never reports the end of speech, send anyway after this many ms
+    private static final long MAX_SPEAKING_MS = 15000;
     private enum Mode { LOADING, WAKE, COMMAND, OFF }
     private static final int VIEW_TYPE_YOU = 1;
     private static final int VIEW_TYPE_ROBOT = 2;
     private static final int VIEW_TYPE_PHONE = 3;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Model model;
-    private SpeechService speechService;
+    private Recognizer wakeRecognizer;          // Vosk recognizer
+    private SpeechService speechService;        // Vosk mic, null while Google has the mic
+    private SpeechRecognizer commandRecognizer; // Google/Android recognizer for the commands
+    private String pendingPartial = "";         // partial text not yet finalized
+    private boolean userSpeaking = false;       // heard speech start
+    private long lastHeardAt = 0;               // ms of the last speech start
+    @Nullable private Runnable commandRestartTask;  // the pending Google restart
+    private boolean recreateCommandRecognizer = false;
+    private int clientErrors = 0;                // num ERROR_CLIENT (code 5) in a row
+    private static final int MAX_CLIENT_ERRORS = 3;
+    private static final long RESTART_AFTER_RESULT_MS = 150;
+
+    // one continuous Google session per command, ended by a
+    // 2 s silence, so there are no restarts between sentences.
+    private boolean segmentedSession = false;       // the current session is segmented
+    private boolean segmentedUnsupported = false;   // the recognizer can't run one continuous Google session per command; use the restart loop
+    private boolean sessionStarted = false;
     private Mode mode = Mode.LOADING;
     private boolean speakMode = false;
     private SharedPreferences prefs;
     private Runnable commandTimeoutTask;
-    private boolean awaitingWakeCallEnd = false;
 
     private static final String ERROR_PREFIX = "error:";
     private TextToSpeech tts;
@@ -216,7 +238,7 @@ public class MainActivity extends AppCompatActivity
                 if (mode == Mode.COMMAND) {
                     endCommandMode();
                 } else if (mode == Mode.WAKE) {
-                    beginCommandMode(false);   // manual trigger, skips the wake phrase
+                    beginCommandMode();   // manual trigger, skips the wake phrase
                 }
             }
 
@@ -306,6 +328,14 @@ public class MainActivity extends AppCompatActivity
             tts.shutdown();
             tts = null;
         }
+        if (commandRecognizer != null) {
+            commandRecognizer.destroy();
+            commandRecognizer = null;
+        }
+        if (wakeRecognizer != null) {
+            wakeRecognizer.close();
+            wakeRecognizer = null;
+        }
         if (model != null) {
             model.close();
             model = null;
@@ -337,79 +367,80 @@ public class MainActivity extends AppCompatActivity
     }
 
     private void startRecognition() {
-        if (speechService != null) return;
+        if (mode == Mode.WAKE || mode == Mode.COMMAND) return;
         if (model == null || !hasMicPermission()) {
             requestRuntimePermissions();
             return;
         }
 
         try {
-            Recognizer recognizer = new Recognizer(model, SAMPLE_RATE);
-            recognizer.setWords(true);
-            speechService = new SpeechService(recognizer, SAMPLE_RATE);
-            speechService.startListening(this);
-            mode = Mode.WAKE;
-            Log.d(TAG, "vosk listening");
+            if (wakeRecognizer == null) {
+                wakeRecognizer = new Recognizer(model, SAMPLE_RATE, wakeAcceptableWords());
+                wakeRecognizer.setWords(true);
+                mode = Mode.WAKE;
+                resumeWakeListening();
+                updateVoiceUi();
+            }
         } catch (IOException e) {
             addStatus("Could not start the recognizer: " + e.getMessage(), VIEW_TYPE_PHONE);
             mode = Mode.OFF;
+            updateVoiceUi();
         }
-        updateVoiceUi();
     }
 
     private void stopRecognition() {
         cancelCommandTimeout();
         ui.removeCallbacksAndMessages(null);
-        if (speechService != null) {
-            speechService.stop();
-            speechService.shutdown();
-            speechService = null;
-        }
+        pauseWakeListening();
+        if (commandRecognizer != null) commandRecognizer.cancel();
+        pendingPartial = "";
+        commandBuffer.setLength(0);
         mode = Mode.OFF;
     }
 
-    @Override
-    public void onPartialResult(String hypothesis) {
+    // Vosk acceptable words: the wake phrases and [unk]
+    private static String wakeAcceptableWords() {
+        JSONArray words = new JSONArray();
+        for (String variant : WAKE_VARIANTS) words.put(variant);
+        words.put("[unk]");
+        return words.toString();
+    }
 
-        String text = extractText(hypothesis, "partial");
-
-        if(mode == Mode.WAKE){
-            if(!text.isEmpty() && wakePhraseTail(text) != null) beginCommandMode(true);
-            return;
-        }
-
-        if(mode == Mode.COMMAND){
-            String p = normalize(text);
-            if(!p.equals(lastPartial) && !isNoise(p)){
-                lastPartial = p;
-                armCommandTimeout();
-            }
+    // Start Vosk's mic loop to listen for wake phrase
+    private void resumeWakeListening() {
+        if (speechService != null || wakeRecognizer == null) return;
+        try {
+            wakeRecognizer.reset();
+            speechService = new SpeechService(wakeRecognizer, SAMPLE_RATE);
+            speechService.startListening(this);
+        } catch (IOException e) {
+            addStatus("Could not start the recognizer: " + e.getMessage(), VIEW_TYPE_PHONE);
+            mode = Mode.OFF;
+            updateVoiceUi();
         }
     }
 
+    // Stop Vosk's mic loop and release the mic, so Google's recognizer can use it
+    private void pauseWakeListening() {
+        if (speechService == null) return;
+        speechService.stop();
+        speechService.shutdown();
+        speechService = null;
+    }
+
+    // Vosk callbacks
+
+    @Override
+    public void onPartialResult(String hypothesis) { }
+
     @Override
     public void onResult(String hypothesis) {
-        lastPartial = "";
-        String text = extractText(hypothesis, "text");
-        if (text.isEmpty()) return;
-
+        if (mode != Mode.WAKE) return;
+        // Only words at or above MIN_WORD_CONF count so noise in a busy room doesn't wake
         String clean = extractConfidentWords(hypothesis);
-        String tail = wakePhraseTail(clean);
-        if(tail == null) tail = wakePhraseTail(text);
-
-        Log.d(TAG, "utterance (" + mode + "): " + text);
-
-        if(mode == Mode.COMMAND){
-            awaitingWakeCallEnd = false;
-            if(tail != null) commandBuffer.setLength(0);
-            findEnd(tail != null ? tail : clean);
-            return;
-        }
-
-        if(mode == Mode.WAKE && tail != null){
-            beginCommandMode(false);
-            if (!tail.isEmpty()) findEnd(tail);
-        }
+        if (clean.isEmpty()) return;
+        Log.d(TAG, "wake utterance: " + clean);
+        if (wakePhraseTail(clean) != null) beginCommandMode();
     }
 
     @Override
@@ -425,10 +456,217 @@ public class MainActivity extends AppCompatActivity
     @Override
     public void onTimeout() {}
 
+    // Command (Google / Android) speech recognizer callbacks
+
+    private void startCommandListening() {
+        if (mode != Mode.COMMAND) return;
+        if (recreateCommandRecognizer && commandRecognizer != null) {
+            // Fresh recognizer after an ERROR_CLIENT
+            commandRecognizer.destroy();
+            commandRecognizer = null;
+        }
+        recreateCommandRecognizer = false;
+        if (commandRecognizer == null) {
+            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                addStatus("Speech recognition isn't available on this tablet. Install or enable "
+                        + "the Google app's speech services.", VIEW_TYPE_PHONE);
+                endCommandMode();
+                return;
+            }
+            commandRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            commandRecognizer.setRecognitionListener(new CommandListener());
+        }
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US");
+        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+        segmentedSession = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !segmentedUnsupported;
+        if (segmentedSession) {
+            // Keep listening across pauses, the session ends after SILENCE_TIMEOUT_MS of silence
+            intent.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION,
+                    RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                    SILENCE_TIMEOUT_MS);
+        }
+        sessionStarted = false;
+        commandRecognizer.startListening(intent);
+    }
+
+    // Send what was heard (finalized text + any partials pending) and go back to wake mode
+    private void finishCommand() {
+        String cmd = (commandBuffer + " " + pendingPartial).trim();
+        commandBuffer.setLength(0);
+        pendingPartial = "";
+        endCommandMode();
+        if (!cmd.isEmpty()) handleCommand(cmd);
+    }
+
+    private void restartCommandListening(long delayMs) {
+        cancelCommandRestart();
+        commandRestartTask = () -> {
+            commandRestartTask = null;
+            if (mode == Mode.COMMAND) startCommandListening();
+        };
+        ui.postDelayed(commandRestartTask, delayMs);
+    }
+
+    private void cancelCommandRestart() {
+        if (commandRestartTask != null) {
+            ui.removeCallbacks(commandRestartTask);
+            commandRestartTask = null;
+        }
+    }
+
+    private final class CommandListener implements android.speech.RecognitionListener {
+        @Override public void onReadyForSpeech(Bundle params) {
+            clientErrors = 0;
+            sessionStarted = true;
+        }
+        @Override public void onRmsChanged(float rmsdB) {}
+        @Override public void onBufferReceived(byte[] buffer) {}
+        @Override public void onEvent(int eventType, Bundle params) {}
+
+        @Override
+        public void onBeginningOfSpeech() {
+            if (mode != Mode.COMMAND || segmentedSession) return;
+            userSpeaking = true;
+            lastHeardAt = SystemClock.uptimeMillis();
+        }
+
+        @Override
+        public void onEndOfSpeech() {
+            if (mode != Mode.COMMAND || segmentedSession) return;
+            userSpeaking = false;
+            if (heardSomething()) armCommandTimeout();
+        }
+
+        @Override
+        public void onPartialResults(Bundle partialResults) {
+            if (mode != Mode.COMMAND) return;
+            String p = normalize(firstResult(partialResults));
+            if (!p.equals(lastPartial) && !isNoise(p)) {
+                lastPartial = p;
+                pendingPartial = p;
+                lastHeardAt = SystemClock.uptimeMillis();
+                // Segmented: Google ends the session on silence, timer as a backup
+                // Otherwise speech start/end drive the timer
+                if (segmentedSession || !userSpeaking) armCommandTimeout();
+            }
+        }
+
+        @Override
+        public void onResults(Bundle results) {
+            if (mode != Mode.COMMAND) return;
+            userSpeaking = false;
+            lastPartial = "";
+            pendingPartial = "";
+            String text = firstResult(results);
+            Log.d(TAG, "command utterance: " + text);
+            if (!text.isEmpty()) findEnd(text);
+            if (mode != Mode.COMMAND) return;
+
+            if (segmentedSession) { finishCommand(); }
+            else { restartCommandListening(RESTART_AFTER_RESULT_MS); }
+        }
+
+        @Override
+        public void onSegmentResults(@NonNull Bundle segmentResults) {
+            if (mode != Mode.COMMAND) return;
+            lastPartial = "";
+            pendingPartial = "";
+            String text = firstResult(segmentResults);
+            Log.d(TAG, "command segment: " + text);
+            if (text.isEmpty()) return;
+            lastHeardAt = SystemClock.uptimeMillis();
+            findEnd(text);   // ends the command on "I'm finished" if noisy environment
+        }
+
+        // Segmented session ended after SILENCE_TIMEOUT_MS
+        @Override
+        public void onEndOfSegmentedSession() {
+            if (mode != Mode.COMMAND) return;
+            finishCommand();
+        }
+
+        @Override
+        public void onError(int error) {
+            if (mode != Mode.COMMAND) return;
+            userSpeaking = false;
+            if (segmentedSession && !sessionStarted && error != SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                // The recognizer wouldn't start a segmented session, use the restart loop from now on
+                segmentedUnsupported = true;
+                recreateCommandRecognizer = true;
+                restartCommandListening(300);
+                return;
+            }
+            if (segmentedSession && heardSomething()
+                    && (error == SpeechRecognizer.ERROR_NO_MATCH
+                        || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                finishCommand();   // the session ended on silence after the user spoke
+                return;
+            }
+            switch (error) {
+                case SpeechRecognizer.ERROR_NO_MATCH:
+                case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                    // Nothing heard, keep listening until the silence timer ends it
+                    restartCommandListening(100);
+                    break;
+                case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
+                    restartCommandListening(300);
+                    break;
+                case SpeechRecognizer.ERROR_CLIENT:
+                    // A start that overlapped the previous session, start over with a fresh recognizer
+                    if (++clientErrors < MAX_CLIENT_ERRORS) {
+                        Log.w(TAG, "speech recognizer ERROR_CLIENT, restarting (" + clientErrors + ")");
+                        recreateCommandRecognizer = true;
+                        restartCommandListening(300);
+                        break;
+                    }
+                    addStatus("Speech recognition error: " + describeSpeechError(error), VIEW_TYPE_PHONE);
+                    endCommandMode();
+                    break;
+                default:
+                    addStatus("Speech recognition error: " + describeSpeechError(error), VIEW_TYPE_PHONE);
+                    endCommandMode();
+            }
+        }
+    }
+
+    @NonNull
+    private static String firstResult(@Nullable Bundle b) {
+        if (b == null) return "";
+        ArrayList<String> list = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+        return list == null || list.isEmpty() || list.get(0) == null ? "" : list.get(0).trim();
+    }
+
+    private static String describeSpeechError(int error) {
+        return switch (error) {
+            case SpeechRecognizer.ERROR_AUDIO -> "microphone problem";
+            case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "no microphone permission";
+            case SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                    "no internet connection";
+            case SpeechRecognizer.ERROR_SERVER -> "speech server error";
+            case SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                 SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "English isn't available";
+            case SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "too many requests";
+            case SpeechRecognizer.ERROR_CLIENT -> "the recognizer kept failing to start (code 5)";
+            default -> "code " + error;
+        };
+    }
+
     private void findEnd(@NonNull String text){
         String t = normalize(text);
-        boolean stop = t.equals(STOP_WORD) || t.endsWith(" " + STOP_WORD);
-        String body = stop ? t.substring(0, t.length() - STOP_WORD.length()).trim() : t;
+        String stopPhrase = null;
+        for (String phrase : STOP_PHRASES) {
+            if (t.equals(phrase) || t.endsWith(" " + phrase)) {
+                stopPhrase = phrase;
+                break;
+            }
+        }
+        boolean stop = stopPhrase != null;
+        String body = stop ? t.substring(0, t.length() - stopPhrase.length()).trim() : t;
 
         if(!isNoise(body)){
             if (commandBuffer.length() > 0) commandBuffer.append(' ');
@@ -445,36 +683,34 @@ public class MainActivity extends AppCompatActivity
         }
     }
 
-    private String extractText(@Nullable String json, @NonNull String key) {
-        if (json == null) return "";
-        try {
-            return new JSONObject(json)
-                    .optString(key, "")
-                    .toLowerCase(Locale.US)
-                    .trim();
-        } catch (JSONException e) {
-            Log.w(TAG, "unparseable hypothesis: " + json);
-            return "";
-        }
-    }
-
-    private void beginCommandMode(boolean fromPartial) {
-        if (mode == Mode.COMMAND) return;
+    // Wake phrase heard, or the button pressed -> hand the mic to Google for the command
+    private void beginCommandMode() {
+        if (mode != Mode.WAKE) return;
         stopSpeaking();   // the user is interrupting
+        pauseWakeListening();
         mode = Mode.COMMAND;
-        awaitingWakeCallEnd = fromPartial;
+        userSpeaking = false;
+        clientErrors = 0;
+        segmentedSession = false;
+        lastPartial = "";
+        pendingPartial = "";
+        commandBuffer.setLength(0);
         updateVoiceUi();
-
-         if(!fromPartial) armCommandTimeout();
+        armCommandTimeout();
+        startCommandListening();
     }
 
     private void endCommandMode() {
         cancelCommandTimeout();
-        awaitingWakeCallEnd = false;
+        cancelCommandRestart();
         if (mode != Mode.COMMAND) return;
+        if (commandRecognizer != null) commandRecognizer.cancel();
         mode = Mode.WAKE;
+        userSpeaking = false;
         lastPartial = "";
+        pendingPartial = "";
         commandBuffer.setLength(0);
+        resumeWakeListening();
         updateVoiceUi();
         flushHeldSpeech();   // replies that came in while the user was talking
     }
@@ -514,16 +750,33 @@ public class MainActivity extends AppCompatActivity
 
         cancelCommandTimeout();
 
-        long delay = commandBuffer.length() > 0 ? SILENCE_TIMEOUT_MS : COMMAND_TIMEOUT_MS;
+        long delay;
+        if (!heardSomething()) {
+            delay = COMMAND_TIMEOUT_MS;
+        } else if (segmentedSession) {
+            delay = MAX_SPEAKING_MS;
+        } else {
+            delay = SILENCE_TIMEOUT_MS;
+        }
+        postCommandTimeout(delay);
+    }
+
+    private boolean heardSomething() {
+        return commandBuffer.length() > 0 || !pendingPartial.isEmpty();
+    }
+
+    private void postCommandTimeout(long delay) {
         commandTimeoutTask = () -> {
             commandTimeoutTask = null;
-            if (commandBuffer.length() > 0){
-                String cmd = commandBuffer.toString().trim();
-                commandBuffer.setLength(0);
-                endCommandMode();
-                if(!cmd.isEmpty()) handleCommand(cmd);
+            if (userSpeaking) {
+                // Still talking, wait for end of speech
+                long quietFor = SystemClock.uptimeMillis() - lastHeardAt;
+                if (quietFor < MAX_SPEAKING_MS) {
+                    postCommandTimeout(MAX_SPEAKING_MS - quietFor);
+                    return;
+                }
             }
-            endCommandMode();
+            finishCommand();   // includes words Google heard but hadn't finalized yet
         };
 
         ui.postDelayed(commandTimeoutTask, delay);
@@ -584,7 +837,7 @@ public class MainActivity extends AppCompatActivity
         return true;
     }
 
-    // "I'm done" button / phrase -> end the robot stack on the kit.
+    // "Shutdown" button / phrase -> end the robot stack on the kit.
     private void stopRobot() {
         if (!KitMessages.stopRobot()) {
             addStatus("Not connected to the kit.", VIEW_TYPE_PHONE);
@@ -649,7 +902,7 @@ public class MainActivity extends AppCompatActivity
                 startStopButton.setBackgroundTintList(ColorStateList.valueOf(ContextCompat.getColor(this, R.color.mh_1)));
             }
 
-            doneButton.setText(speakMode ? "“Hey Robot, I'm Done”" : "I'm Done");
+            doneButton.setText(speakMode ? "“Hey Robot, Shutdown”" : "Shutdown");
 
         });
     }
@@ -715,9 +968,10 @@ public class MainActivity extends AppCompatActivity
 
         connectedTarget = target;
         kit = settings.isBluetooth()
-                ? new BluetoothKitLink(settings.getKitMac(), settings.getChannel(), this)
+                ? new BluetoothKitLink(settings.getKitMac(), this)
                 : (settings.isBle() ? new BleKitLink(this) : new TcpClientKitLink(host, KIT_PORT, this));
         KitMessages.setLink(kit);
+        KitMessages.setWifi(settings.getWifiSsid(), settings.getWifiPassword());
         addStatus("Connecting over " + type + "\u2026", VIEW_TYPE_PHONE);
         startConnectCountdown();
         kit.connect();

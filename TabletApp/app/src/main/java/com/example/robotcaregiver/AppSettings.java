@@ -21,11 +21,11 @@ public class AppSettings {
     private static final String KEY_KIT_HOST = "kit_host";
     private static final String KEY_KIT_MAC = "kit_mac";
     private static final String KEY_TRANSPORT = "transport";
+    private static final String KEY_WIFI_SSID = "wifi_ssid";
+    private static final String KEY_WIFI_PASSWORD = "wifi_password";
     public static final String TRANSPORT_TCP = "tcp";
     public static final String TRANSPORT_BT = "bluetooth";
     public static final String TRANSPORT_BLE = "ble";
-    private static final String KEY_CHANNEL = "rfcomm_channel";
-    private static final int DEFAULT_CHANNEL = 4;
 
     private final SharedPreferences prefs;
 
@@ -64,16 +64,6 @@ public class AppSettings {
         return prefs.getString(KEY_KIT_HOST, null);
     }
 
-    public int getChannel(){
-        return prefs.getInt(KEY_CHANNEL, DEFAULT_CHANNEL);
-    }
-
-    public boolean setChannel(int ch){
-        if (ch < 1 || ch > 30) return false;
-        prefs.edit().putInt(KEY_CHANNEL, ch).apply();
-        return true;
-    }
-
     public void setKitHost(@NonNull String host) {
         prefs.edit().putString(KEY_KIT_HOST, host.trim()).apply();
     }
@@ -85,6 +75,26 @@ public class AppSettings {
 
     public void setKitMac(@NonNull String mac) {
         prefs.edit().putString(KEY_KIT_MAC, mac.trim()).apply();
+    }
+
+    // WiFi network the kit should join, sent to the kit when the app connects
+    @Nullable
+    public String getWifiSsid() {
+        return prefs.getString(KEY_WIFI_SSID, null);
+    }
+
+    @NonNull
+    public String getWifiPassword() {
+        return prefs.getString(KEY_WIFI_PASSWORD, "");
+    }
+
+    // ssid null or empty clears the saved network
+    public void setWifi(@Nullable String ssid, @NonNull String password) {
+        if (ssid == null || ssid.isEmpty()) {
+            prefs.edit().remove(KEY_WIFI_SSID).remove(KEY_WIFI_PASSWORD).apply();
+        } else {
+            prefs.edit().putString(KEY_WIFI_SSID, ssid).putString(KEY_WIFI_PASSWORD, password).apply();
+        }
     }
 
     public boolean isConfigured() {
